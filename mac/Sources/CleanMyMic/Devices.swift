@@ -56,73 +56,15 @@ nonisolated func nonBluetoothMicrophoneSource(_ uids: [String?], in devices: [Au
         ?? local.first)?.id
 }
 
-nonisolated enum SystemInputChange: Equatable {
-    case none, releaseOwnership
-    case claim(AudioDeviceID, previousUID: String), restore(AudioDeviceID)
-    case avoidBluetooth(AudioDeviceID)
-
-    static func decide(current: AudioDevice?, devices: [AudioDevice], previousUID: String?,
-                       preferredInputUID: String? = nil, lastNonBluetoothUID: String? = nil,
-                       enabled: Bool, allowClaim: Bool, leaveVirtualInput: Bool = false,
-                       avoidBluetoothInput: Bool = false, releasing: Bool = false) -> Self {
-        guard let current else { return .none }  // Core Audio may be between devices
-        // Pick the best non-CleanMyMic input to hand back to macOS: explicit user choice in CleanMyMic (if connected),
-        // then whatever macOS was using before CleanMyMic claimed it (even a third-party virtual input), then built-in.
-        func restoreTarget() -> AudioDeviceID? {
-            if avoidBluetoothInput {
-                if let preferredInputUID, !preferredInputUID.isEmpty, preferredInputUID != micUID,
-                   let chosen = devices.first(where: { $0.uid == preferredInputUID && $0.isMicrophoneSource && !$0.isBluetooth }) {
-                    return chosen.id
-                }
-                if let previousUID,
-                   let original = devices.first(where: { $0.uid == previousUID && $0.inputs && $0.uid != micUID && !$0.isBluetooth }) {
-                    return original.id
-                }
-                if let local = nonBluetoothMicrophoneSource([lastNonBluetoothUID], in: devices) {
-                    return local
-                }
-            }
-            if let preferredInputUID, !preferredInputUID.isEmpty, preferredInputUID != micUID,
-               let chosen = devices.first(where: { $0.uid == preferredInputUID && $0.isMicrophoneSource }) {
-                return chosen.id
-            }
-            if let previousUID,
-               let original = devices.first(where: { $0.uid == previousUID && $0.inputs && $0.uid != micUID }) {
-                return original.id
-            }
-            return microphoneSource([], in: devices)
-        }
-        if let previousUID {
-            if current.uid != micUID {
-                // Connecting Bluetooth headphones auto-switches macOS input; reclaim CleanMyMic instead of dropping it.
-                if avoidBluetoothInput && !releasing && enabled && current.isBluetooth,
-                   cleanMicOutput(in: devices) != nil,
-                   let mic = devices.first(where: { $0.uid == micUID && $0.inputs }) {
-                    return .claim(mic.id, previousUID: previousUID)
-                }
-                return .releaseOwnership
-            }
-            guard !enabled else { return .none }
-            guard let target = restoreTarget() else { return .none }
-            return .restore(target)
-        }
-        // Even if CleanMyMic was chosen manually in macOS Sound settings, turning CleanMyMic off or quitting
-        // always switches macOS Sound away so the Mac is never left on an off or dead virtual mic.
-        if leaveVirtualInput, current.uid == micUID {
-            guard let target = restoreTarget() else { return .none }
-            return .restore(target)
-        }
-        if enabled, allowClaim, current.uid != micUID, !current.uid.isEmpty,
-           cleanMicOutput(in: devices) != nil,
-           let mic = devices.first(where: { $0.uid == micUID && $0.inputs }) {
-            return .claim(mic.id, previousUID: current.uid)
-        }
-        if avoidBluetoothInput && !releasing && current.isBluetooth,
-           let target = nonBluetoothMicrophoneSource([preferredInputUID, lastNonBluetoothUID], in: devices) {
-            return .avoidBluetooth(target)
-        }
-        return .none
-    }
+/// The physical source is independent of the public virtual input. Don't interrupt an
+/// open stream just because macOS picked a new default or a headset reconnected.
+nonisolated func physicalSource(in devices: [AudioDevice], preferred: String, current: AudioDeviceID?,
+                                candidates: [String?], avoidBluetooth: Bool) -> AudioDeviceID? {
+    let mics = devices.filter(\.isMicrophoneSource)
+    if let current, mics.contains(where: { $0.id == current }) { return current }
+    if let chosen = mics.first(where: { $0.uid == preferred }) { return chosen.id }
+    if avoidBluetooth, let local = nonBluetoothMicrophoneSource(candidates, in: mics) { return local }
+    return microphoneSource(candidates, in: mics)
 }
 
 nonisolated func cleanMicOutput(in devices: [AudioDevice]) -> AudioDevice? {
