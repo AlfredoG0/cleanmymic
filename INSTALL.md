@@ -46,6 +46,8 @@ open mac/build/CleanMyMic.app
 
 The top switch turns cleanup on or off. Off passes original audio through the same virtual mic. Keep the app running. If CleanMyMic is the Mac input, quitting returns the Mac to the previous input when available. If you change the input in Sound settings, CleanMyMic respects that choice.
 
+With a laptop lid closed, **Automatic** skips the built-in mic even when Sound still lists it as the default. If you explicitly selected the built-in mic, open the lid or choose an external mic from the menu.
+
 **Settings > Cleanup** includes **Keep quiet words audible (beta)**, which may also raise nearby voices. It compares a few seconds of speech in memory and discards the comparison when you end the call or turn cleanup off. **Prefer non-Bluetooth mics in Automatic** only affects the source inside CleanMyMic. You can still select any connected mic directly. **Show Log in Finder** under About opens the local diagnostics log, which contains device and app details but no audio.
 
 ## Build a `.pkg` installer

@@ -136,6 +136,7 @@ final class Controller {
     /// The test's own comparison: never changes `noiseRemoval`, which is what calls get.
     var testCleaned = true { didSet { pipeline?.setMix(mix) } }
     var devices = audioDevices()
+    private var lidClosed = macLidClosed()
     private(set) var headphones = defaultDevice(input: false)  // where a test plays: the system output
     private(set) var status = "Starting…" {
         didSet { startingSince = status == "Starting…" ? startingSince ?? Date() : nil }
@@ -190,6 +191,10 @@ final class Controller {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                           object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.woken() }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.checkLid() }
         }
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkStuck() }
@@ -257,7 +262,11 @@ final class Controller {
         let system = devices.first { $0.id == defaultDevice(input: true) }?.uid
         return physicalSource(in: devices, preferred: inputUID, current: keepCurrent && isRunning ? cleaning : nil,
                               candidates: [system, systemRouting.previousUID, systemRouting.lastNonBluetoothUID],
-                              avoidBluetooth: avoidBluetoothInput)
+                              avoidBluetooth: avoidBluetoothInput, lidClosed: lidClosed)
+    }
+
+    private func checkLid() {
+        if macLidClosed() != lidClosed { devicesChanged() }
     }
 
     private func woken() {
@@ -270,6 +279,7 @@ final class Controller {
 
     /// A device came or went: the mic in use, or the one we've been waiting for.
     private func devicesChanged() {
+        lidClosed = macLidClosed()
         devices = audioDevices()
         headphones = defaultDevice(input: false)
         let defIn = devices.first { $0.id == defaultDevice(input: true) }
@@ -354,20 +364,25 @@ final class Controller {
 
     private func start(_ gen: Int, recovering: Bool) async {
         do {
+            lidClosed = macLidClosed()
             devices = audioDevices()
             guard let output = cleanMicOutput(in: devices), let mic = devices.first(where: { $0.uid == micUID }) else {
                 try observeMic(nil)
                 failed("Install the CleanMyMic virtual microphone to use it in calls.", gen)
                 return
             }
-            guard let input = source() else { failed("No microphone found.", gen); return }
+            try observeMic(mic.id)
+            destination = output.id
+            guard let input = source() else {
+                cleaning = nil
+                status = lidClosed ? "Mac lid closed. Open it or choose an external mic." : "No microphone found."
+                return
+            }
             guard let model = Bundle.main.url(forResource: model, withExtension: "mlmodelc") else {
                 failed(AudioError.noModel(modelDisplayName(self.model)).description, gen)
                 return
             }
-            try observeMic(mic.id)
             cleaning = input
-            destination = output.id
             consumerActive = try otherAppIsRecording(from: mic.id)
             if testing && (consumerActive || testBlocker != nil) { testing = false; return }  // didSet restarts
             guard consumerActive || testing else {
@@ -416,6 +431,8 @@ final class Controller {
             status = testing ? "Testing" : "In use"
             while !Task.isCancelled {
                 try await Task.sleep(for: .seconds(3))
+                checkLid()
+                guard gen == generation else { return }
                 if !testing, let observedMic, try !otherAppIsRecording(from: observedMic) {
                     AppLog.shared.info("mic", "consumer gone on health poll; returning to Ready")
                     restart()

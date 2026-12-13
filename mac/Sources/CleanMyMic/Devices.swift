@@ -2,6 +2,7 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import IOKit
 
 nonisolated struct AudioDevice: Identifiable, Hashable, Sendable {
     let id: AudioDeviceID
@@ -56,12 +57,24 @@ nonisolated func nonBluetoothMicrophoneSource(_ uids: [String?], in devices: [Au
         ?? local.first)?.id
 }
 
+/// Core Audio can report a live, running built-in mic that only delivers
+/// digital zeros with the lid closed. An unknown lid state is not a reason to switch.
+nonisolated func macLidClosed() -> Bool {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    guard service != 0 else { return false }
+    defer { IOObjectRelease(service) }
+    let state = IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+    return state?.takeRetainedValue() as? Bool ?? false
+}
+
 /// The physical source is independent of the public virtual input. Don't interrupt an
 /// open stream just because macOS picked a new default or a headset reconnected.
 nonisolated func physicalSource(in devices: [AudioDevice], preferred: String, current: AudioDeviceID?,
-                                candidates: [String?], avoidBluetooth: Bool) -> AudioDeviceID? {
-    let mics = devices.filter(\.isMicrophoneSource)
+                                candidates: [String?], avoidBluetooth: Bool, lidClosed: Bool) -> AudioDeviceID? {
+    let mics = devices.filter { $0.isMicrophoneSource && !(lidClosed && $0.isBuiltIn) }
     if let current, mics.contains(where: { $0.id == current }) { return current }
+    // An explicit selection is not permission to use a different mic when the lid closes.
+    if lidClosed && devices.contains(where: { $0.uid == preferred && $0.isBuiltIn }) { return nil }
     if let chosen = mics.first(where: { $0.uid == preferred }) { return chosen.id }
     if avoidBluetooth, let local = nonBluetoothMicrophoneSource(candidates, in: mics) { return local }
     return microphoneSource(candidates, in: mics)

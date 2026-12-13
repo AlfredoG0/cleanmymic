@@ -168,7 +168,8 @@ import Testing
 
     @Test func keepTheActiveMicUntilItDisappears() {
         func source(_ all: [AudioDevice], _ current: AudioDeviceID?, _ preferred: String = "") -> AudioDeviceID? {
-            physicalSource(in: all, preferred: preferred, current: current, candidates: [headset.uid], avoidBluetooth: true)
+            physicalSource(in: all, preferred: preferred, current: current, candidates: [headset.uid],
+                           avoidBluetooth: true, lidClosed: false)
         }
         #expect(source(devices, nil) == usb.id)
         #expect(source(devices, nil, headset.uid) == headset.id)
@@ -177,6 +178,23 @@ import Testing
         #expect(source([mic, cable, usb], headset.id, headset.uid) == usb.id)
         #expect(source([mic, cable, headset], usb.id) == headset.id)
         #expect(source([mic, cable], mic.id) == nil)
+    }
+
+    @Test func aClosedLidMakesTheInternalMicUnavailableEvenWhenItIsTheSystemDefault() {
+        let builtIn = AudioDevice(id: 5, uid: "internal", name: "Internal", inputs: true, outputs: false,
+                                  transport: kAudioDeviceTransportTypeBuiltIn)
+        func source(_ all: [AudioDevice], _ current: AudioDeviceID?, closed: Bool, preferred: String = "") -> AudioDeviceID? {
+            physicalSource(in: all, preferred: preferred, current: current, candidates: [builtIn.uid],
+                           avoidBluetooth: true, lidClosed: closed)
+        }
+        let docked = devices + [builtIn]
+        #expect(source(docked, nil, closed: false) == builtIn.id)
+        #expect(source(docked, nil, closed: true) == usb.id)
+        #expect(source(docked, builtIn.id, closed: true) == usb.id)
+        #expect(source(docked, usb.id, closed: false) == usb.id)
+        #expect(source(docked, builtIn.id, closed: true, preferred: builtIn.uid) == nil)
+        #expect(source(docked, nil, closed: true, preferred: headset.uid) == headset.id)
+        #expect(source([mic, cable, builtIn], nil, closed: true) == nil)
     }
 }
 
