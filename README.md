@@ -1,5 +1,12 @@
 # CleanMyMic
 
+> **AirPods 听写实验分支** · [本地版构建、使用与回退](mac/LOCAL-DICTATION.md)
+>
+> 这个分支增加了固定麦克风、中文状态提示和可选的「只听我说」模式，下方的安装包和原版评测来自上游，安装包不含分支改动
+>
+> **Local dictation build** · See the [fork guide](mac/LOCAL-DICTATION.md) for the separate build and optional speaker enrollment
+> The package and benchmarks below refer to upstream releases
+
 A small macOS menu bar app that removes background noise, room echo and nearby voices from your microphone in Zoom, Meet, Teams, OBS and any other app. Everything runs locally on Apple Silicon - free, open source, no account, no cloud.
 
 <p align="center">
