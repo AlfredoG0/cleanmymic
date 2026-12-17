@@ -60,7 +60,10 @@ nonisolated final class AudioTransport: @unchecked Sendable {
         inputChunk = Int(ceil(input.rate / 100))
         let burst = Double(min(80, max(20, burstMilliseconds)))
         inputLimit = max(8 * inputChunk, Int(ceil(input.rate * burst * 2.5 / 1000)))
-        let outputMilliseconds = burst == 20 ? 65 : 2 * burst + 40
+        // Studio can drain 80 ms of accepted input before playback runs
+        // again. Keep the 20 ms reserve and one 10 ms block for callbacks
+        // that split a block. The priming threshold and drift target stay put.
+        let outputMilliseconds = max(110, 2 * burst + 40)
         outputLimit = Int(ceil(output.rate * outputMilliseconds / 1000))
         primingFrames = Int(ceil(output.rate * burst / 1000))
         outputPerInput = output.rate / input.rate

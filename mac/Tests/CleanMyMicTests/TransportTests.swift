@@ -238,8 +238,46 @@ private nonisolated func withBuffer(_ samples: inout [Float], channels: UInt32 =
     #expect(transport.isStopped && transport.stats.invalid)
 }
 
+@Test(arguments: [24_000, 44_100, 48_000], [false, true])
+func studioPreservesShortHeadsetBacklogInOrder(_ rate: Int, _ splitBlock: Bool) throws {
+    let transport = try bridge(output: Double(rate))
+    let blockSize = rate / 100
+    // A 512-frame callback at 48 kHz can leave a partial block above the
+    // two-block reserve. Accept four 20 ms packets before the worker catches up.
+    let queuedBlocks = splitBlock ? 4 : 3
+    let rendered = splitBlock ? (512 * rate + 47_999) / 48_000 : blockSize
+    let reserve = blockSize * queuedBlocks - rendered
+    for _ in 0..<queuedBlocks {
+        transport.enqueue([Float](repeating: 0.125, count: blockSize))
+    }
+    try #require(stereoRender(transport, frames: rendered).allSatisfy { $0 == 0.125 })
+    var input = [Float](repeating: 0.25, count: 480)
+    for _ in 0..<4 { withBuffer(&input) { transport.receive($0) } }
+    try #require(transport.stats.inputDrops == 0)
+    var taken = [Float](repeating: 0, count: 240)
+    var markedGap = false
+    for index in 1...8 {
+        guard let gap = transport.take(into: &taken) else {
+            Issue.record("worker stopped before the accepted input was drained")
+            return
+        }
+        if gap { markedGap = true }
+        transport.enqueue([Float](repeating: Float(index) / 10, count: blockSize))
+    }
+    #expect(!markedGap)
+    let dropped = transport.stats.outputDrops
+    try #require(dropped == 0, "discarded \(dropped) samples")
+    try #require(stereoRender(transport, frames: reserve).allSatisfy { $0 == 0.125 })
+    for index in 1...8 {
+        let block = stereoRender(transport, frames: blockSize)
+        try #require(block.allSatisfy { $0 == Float(index) / 10 })
+    }
+    #expect(transport.stats.padding == 0)
+    #expect(transport.queuedAt48k == 0)
+}
+
 @Test func transportBoundsNormalQueuesAndPrimesForTheProcessingBlock() throws {
-    for (burst, inputBlocks, outputMilliseconds) in [(20, 8, 65), (40, 10, 120), (80, 20, 200)] {
+    for (burst, inputBlocks, outputMilliseconds) in [(20, 8, 110), (40, 10, 120), (80, 20, 200)] {
         for rate in [24000, 48000] {
             let transport = try bridge(output: Double(rate), burst: burst)
             let framesPerMillisecond = rate / 1000
@@ -289,8 +327,8 @@ private nonisolated func withBuffer(_ samples: inout [Float], channels: UInt32 =
     var small = [Float](repeating: 0.1, count: 80)
     withBuffer(&small) { transport.receive($0) }
     _ = stereoRender(transport, frames: 3840)
-    #expect(transport.queuedAt48k == 48 * (65 - 10))
-    #expect(transport.stats.outputDrops == (8192 / 80) * 3840 - 8192 - 65 * 384)
+    #expect(transport.queuedAt48k == 48 * (110 - 10))
+    #expect(transport.stats.outputDrops == (8192 / 80) * 3840 - 8192 - 110 * 384)
     #expect(transport.take(into: &worker) == true)
 }
 
@@ -304,8 +342,10 @@ private nonisolated func withBuffer(_ samples: inout [Float], channels: UInt32 =
     #expect(transport.stats.padding == 0)
     #expect(transport.stats.startupPadding == 8192)
     _ = stereoRender(transport, frames: 240)
-    for _ in 0..<10 { transport.enqueue(chunk) }
-    #expect(transport.queuedAt48k == 65 * 48)
+    let startingFrames = transport.queuedAt48k / 2
+    for _ in 0..<12 { transport.enqueue(chunk) }
+    #expect(transport.queuedAt48k == 110 * 48)
+    #expect(transport.stats.outputDrops == startingFrames + 12 * chunk.count - 110 * 24)
 }
 
 @Test func largeHardwareBuffersNeverWaitForAnImpossibleQueueDepth() throws {
