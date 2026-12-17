@@ -49,35 +49,17 @@ import Testing
     #expect(microphoneSource([micUID], in: [virtual]) == nil)
 }
 
-@Test func systemRoutingRequiresOptInAndRespectsManualChoices() {
-    let mic = AudioDevice(id: 1, uid: micUID, name: "CleanMyMic", inputs: true, outputs: false)
-    let cable = AudioDevice(id: 2, uid: cableUID, name: "Cable", inputs: false, outputs: true)
-    let physical = AudioDevice(id: 3, uid: "usb", name: "USB mic", inputs: true, outputs: false)
-    let alternative = AudioDevice(id: 4, uid: "other", name: "Other input", inputs: true, outputs: false, isVirtual: true)
-    let devices = [mic, cable, physical, alternative]
-    func change(_ current: AudioDevice?, _ saved: String?, enabled: Bool, claim: Bool = false) -> SystemInputChange {
-        .decide(current: current, devices: devices, previousUID: saved, enabled: enabled, allowClaim: claim)
-    }
-    #expect(change(physical, nil, enabled: false, claim: true) == .none)
-    #expect(change(physical, nil, enabled: true) == .none)
-    #expect(change(physical, nil, enabled: true, claim: true) == .claim(mic.id, previousUID: "usb"))
-    #expect(change(mic, "usb", enabled: true) == .none)
-    #expect(change(mic, "usb", enabled: false) == .restore(3))
-    #expect(change(mic, "other", enabled: false) == .restore(4))
-    #expect(change(mic, "disconnected", enabled: false) == .restore(3))
-    #expect(change(mic, nil, enabled: false) == .none)
-    #expect(change(alternative, "usb", enabled: true, claim: true) == .releaseOwnership)
-    #expect(change(nil, "usb", enabled: false) == .none)
-}
-
-@Test func theAppsOwnRecordingDoesNotCountAsSomeoneUsingTheMic() {
-    func alone(_ readers: [(pid: pid_t, uids: [String])]) -> Bool { onlySelfRecords(from: micUID, readers: readers, me: 7) }
-    #expect(alone([(7, [micUID])]))
-    #expect(!alone([(7, [micUID]), (8, [micUID])]))  // Sound settings showing the level, say
-    #expect(!alone([(7, [micUID]), (8, ["CADefaultDeviceAggregate-812-0"])]))  // may wrap the mic: assume it does
-    #expect(!alone([(8, [micUID])]))
-    #expect(!alone([(7, ["airpods"]), (8, ["usb"])]))  // the normal case: we read the physical mic
-    #expect(alone([(7, [micUID]), (8, ["usb"])]))
+@Test func explicitSourcesRejectRecycledIDsAndVirtualMicrophones() {
+    let headset = AudioDevice(id: 107, uid: "headset", name: "BT", inputs: true, outputs: false)
+    let recycled = AudioDevice(id: 107, uid: "different", name: "USB", inputs: true, outputs: false)
+    let aggregate = AudioDevice(id: 231, uid: "aggregate", name: "Mix", inputs: true, outputs: true,
+                                transport: kAudioDeviceTransportTypeAggregate)
+    let unknown = AudioDevice(id: 6, uid: "", name: "Unresolved", inputs: true, outputs: false)
+    #expect(!aggregate.isMicrophoneSource && !unknown.isMicrophoneSource)
+    #expect(physicalSource(in: [recycled, aggregate], preferred: headset.uid, current: headset.id,
+                           candidates: [recycled.uid], avoidBluetooth: false, lidClosed: false) == nil)
+    #expect(physicalSource(in: [headset, aggregate], preferred: headset.uid, current: aggregate.id,
+                           candidates: [], avoidBluetooth: false, lidClosed: false) == headset.id)
 }
 
 @Test func aHungAudioPathIsNoticedWhetherStartingOrRunning() {
@@ -98,98 +80,353 @@ import Testing
     watch = PlaybackWatch(recovering: true)
     let afterRestart = watch.advanced(to: 0)
     #expect(!afterRestart && !watch.canRestart)
-    let delivered = watch.advanced(to: 480)  // queued silence counts as delivered audio
-    #expect(delivered && watch.canRestart)
+    let advanced = watch.advanced(to: 480)  // queued silence counts as delivered audio
+    #expect(advanced && watch.canRestart)
     let stalled = !watch.advanced(to: 480)
     #expect(stalled)
 }
 
-@MainActor @Test func delayedSystemChangesRespectOffManualOverrideAndRelaunch() {
-    let suite = "dev.vaze.CleanMyMic.tests." + UUID().uuidString
-    let prefs = UserDefaults(suiteName: suite)!
-    defer { prefs.removePersistentDomain(forName: suite) }
+@MainActor struct RoutingTests {
     let mic = AudioDevice(id: 1, uid: micUID, name: "CleanMyMic", inputs: true, outputs: false)
     let cable = AudioDevice(id: 2, uid: cableUID, name: "Cable", inputs: false, outputs: true)
-    let usb = AudioDevice(id: 3, uid: "usb", name: "USB microphone", inputs: true, outputs: false)
-    let headset = AudioDevice(id: 4, uid: "headset", name: "Headset", inputs: true, outputs: false)
-    var current = usb.id
-    var writes: [AudioDeviceID] = []
-    func launch() -> SystemInputRouting {
-        SystemInputRouting(defaults: prefs, devices: { [mic, cable, usb, headset] },
-                           current: { current }, select: { writes.append($0) })
+    let usb = AudioDevice(id: 3, uid: "usb", name: "USB mic", inputs: true, outputs: false,
+                          transport: kAudioDeviceTransportTypeUSB)
+    let headset = AudioDevice(id: 4, uid: "bt", name: "Headset", inputs: true, outputs: false,
+                              transport: kAudioDeviceTransportTypeBluetooth)
+    var devices: [AudioDevice] { [mic, cable, usb, headset] }
+    let suite = "dev.vaze.CleanMyMic.tests." + UUID().uuidString
+
+    @Test func onlyTheReturningPinnedHeadsetCanRestoreThePreviouslySelectedVirtualMicOnce() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let returned = AudioDevice(id: 81, uid: headset.uid, name: "Renamed", inputs: true, outputs: false,
+                                   transport: kAudioDeviceTransportTypeBluetooth)
+        var all = devices
+        var current = mic.id
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { all }, current: { current },
+                                        select: { writes.append($0); current = $0 })
+        router.setReconnect(true, preferred: headset.uid, snapshot: all)
+        func observe(_ time: TimeInterval) {
+            router.observeConnection(preferred: headset.uid, snapshot: all, now: time)
+        }
+        all.removeAll { $0 == headset }
+        observe(1)
+        observe(180)
+        all.append(returned)
+        observe(181)
+        current = returned.id
+        observe(181.15)
+        #expect(current == mic.id && writes == [mic.id])
+        observe(181.18)
+        current = returned.id
+        observe(181.20)
+        observe(186)
+        #expect(current == returned.id && writes == [mic.id])
+        // A second disconnect starts with the user's direct selection.
+        all.removeAll { $0 == returned }
+        current = mic.id
+        observe(190)
+        all.append(returned)
+        current = returned.id
+        observe(191)
+        #expect(writes == [mic.id])
     }
-    var router = launch()
-    router.update(cleanupOn: true, allowClaim: true)
-    #expect(writes.isEmpty)
-    router.setEnabled(true, cleanupOn: true)
-    router.update(cleanupOn: false)  // off before Core Audio confirms the claim
-    #expect(writes == [mic.id])
-    current = mic.id
-    router.update(cleanupOn: false)
-    #expect(writes == [mic.id, usb.id])
-    // The restore completes after a normal quit. The opt-in survives the next launch.
-    current = usb.id
-    router = launch()
-    router.update(cleanupOn: true, allowClaim: true)
-    #expect(router.enabled && writes == [mic.id, usb.id, mic.id])
-    current = mic.id
-    router.update(cleanupOn: true)
-    current = headset.id
-    router.update(cleanupOn: true)
-    #expect(!router.enabled)
-    #expect(prefs.string(forKey: "restoreInput") == nil)
-    router.update(cleanupOn: false, release: true)
-    #expect(writes == [mic.id, usb.id, mic.id])
+
+    @Test func reconnectGuardDoesNotActOnStartupOtherInputsOrLateChanges() {
+        for scenario in ["launch", "late", "usb", "old-id", "opt-out", "missing-cable", "different-selection", "wake"] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var all = devices
+            var current = mic.id
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { all }, current: { current },
+                                            select: { writes.append($0) })
+            if scenario == "launch" { all.removeAll { $0 == headset } }
+            router.setReconnect(true, preferred: headset.uid, snapshot: all)
+            all.removeAll { $0 == headset }
+            router.observeConnection(preferred: headset.uid, snapshot: all, now: 1)
+            if scenario == "usb" {
+                current = usb.id
+                router.observeConnection(preferred: headset.uid, snapshot: all, now: 2)
+            }
+            if scenario == "opt-out" { router.setReconnect(false, preferred: headset.uid, snapshot: all) }
+            if scenario == "wake" { router.resetConnection() }
+            if scenario == "old-id" {
+                all.append(AudioDevice(id: headset.id, uid: "other", name: headset.name, inputs: true,
+                                       outputs: false, transport: kAudioDeviceTransportTypeBluetooth))
+            } else {
+                all.append(headset)
+            }
+            if scenario == "missing-cable" { all.removeAll { $0 == cable } }
+            if scenario == "late" { router.observeConnection(preferred: headset.uid, snapshot: all, now: 3) }
+            current = headset.id
+            router.observeConnection(preferred: scenario == "different-selection" ? usb.uid : headset.uid,
+                                     snapshot: all, now: 4)
+            #expect(writes.isEmpty, "unexpected change in \(scenario)")
+        }
+    }
+
+    @Test func incompleteHeadsetMetadataDoesNotEstablishADisconnect() {
+        let unknownTransport = AudioDevice(id: headset.id, uid: headset.uid, name: headset.name,
+                                           inputs: true, outputs: false)
+        let noInput = AudioDevice(id: headset.id, uid: headset.uid, name: headset.name,
+                                  inputs: false, outputs: true, transport: headset.transport)
+        let unknownUID = AudioDevice(id: headset.id, uid: "", name: headset.name,
+                                     inputs: true, outputs: false, transport: headset.transport)
+        let duplicate = AudioDevice(id: 82, uid: headset.uid, name: headset.name,
+                                    inputs: true, outputs: false, transport: headset.transport)
+        for incomplete in [[unknownTransport], [noInput], [unknownUID], [headset, duplicate]] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var current = mic.id
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                            select: { writes.append($0) })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb] + incomplete, now: 1)
+            current = headset.id
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+            #expect(writes.isEmpty)
+        }
+    }
+
+    @Test func intermediateInputOverrideOrUnknownInputCancelsReconnect() {
+        for intermediate in [usb.id, nil, AudioDeviceID(900)] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var current: AudioDeviceID? = mic.id
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                            select: { writes.append($0) })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+            current = intermediate
+            router.refresh(snapshot: devices)
+            current = headset.id
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+            #expect(writes.isEmpty)
+        }
+    }
+
+    @Test func ambiguousReturnCannotRestoreTheMacInput() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var current = mic.id
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                        select: { writes.append($0) })
+        router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+        router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+        let duplicate = AudioDevice(id: 82, uid: headset.uid, name: headset.name,
+                                    inputs: true, outputs: false, transport: headset.transport)
+        current = headset.id
+        router.observeConnection(preferred: headset.uid, snapshot: devices + [duplicate], now: 2)
+        router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2.05)
+        #expect(writes.isEmpty)
+    }
+
+    @Test func transientManualSelectionOnAnyReadPreventsAnAutomaticWrite() {
+        for badRead in 0...4 {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var returned = false
+            var readIndex = 0
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: {
+                guard returned else { return mic.id }
+                readIndex += 1
+                return readIndex == badRead ? usb.id : headset.id
+            }, select: { writes.append($0) })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+            returned = true
+            router.refresh(snapshot: devices, observedInput: badRead == 0 ? usb.id : headset.id)
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2.1)
+            #expect(writes.isEmpty, "overrode selection on read \(badRead)")
+        }
+    }
+
+    @Test func inputNotificationsSurviveDeviceListDebounce() {
+        for alreadyListed in [false, true] {
+            for earlierChoice in [usb.uid, "", nil, mic.uid, headset.uid] {
+                let prefs = UserDefaults(suiteName: suite)!
+                defer { prefs.removePersistentDomain(forName: suite) }
+                var current = mic.id
+                var writes: [AudioDeviceID] = []
+                let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                                select: { writes.append($0); current = $0 })
+                router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+                router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+                if alreadyListed {
+                    router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+                }
+                router.noteDefaultInput(earlierChoice)
+                router.noteDefaultInput(headset.uid)
+                current = headset.id
+                router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2.05)
+                let eligible = earlierChoice == mic.uid || earlierChoice == headset.uid
+                #expect(writes == (eligible ? [mic.id] : []))
+            }
+        }
+    }
+
+    @Test func reconnectConsumesOneAttemptEvenWhenTheWriteFailsOrTheSourceChanges() {
+        for selectionChanged in [false, true] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var current = mic.id
+            var all = devices
+            var attempts = 0
+            var reads = 0
+            let router = SystemInputRouting(defaults: prefs, devices: { all }, current: {
+                reads += 1
+                if selectionChanged && reads == 2 { current = usb.id }
+                return current
+            }, select: { _ in
+                attempts += 1
+                throw AudioError.defaultInput
+            })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            all.removeAll { $0 == headset }
+            router.observeConnection(preferred: headset.uid, snapshot: all, now: 1)
+            all = devices
+            current = headset.id
+            reads = 0
+            for index in 2...10 {
+                router.observeConnection(preferred: headset.uid, snapshot: all, now: Double(index))
+            }
+            #expect(attempts == (selectionChanged ? 0 : 1))
+            #expect(current == (selectionChanged ? usb.id : headset.id))
+        }
+    }
+
+    @Test func upgradeAndBluetoothChangesNeverClaimTheMacInput() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        prefs.set(true, forKey: "useSystemInput")
+        prefs.set(true, forKey: "avoidBluetoothInput")
+        prefs.set(usb.uid, forKey: "restoreInput")
+        var current = headset.id
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { devices },
+                                        current: { current }, select: { writes.append($0) })
+        for device in [usb, headset, mic, headset] {
+            current = device.id
+            router.refresh()
+            #expect(router.enabled == (device == mic))
+        }
+        router.release()
+        #expect(writes.isEmpty)
+        #expect(router.lastNonBluetoothUID == usb.uid)
+    }
+
+    @Test func quittingABlockedInstanceNeverChangesTheOtherProducersRoute() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { devices },
+                                        current: { mic.id }, select: { writes.append($0) })
+        router.release(anotherProducer: true)
+        #expect(writes.isEmpty)
+        #expect(router.enabled)
+    }
+
+    @Test func delayedSelectionIsOneShotAndAnOverrideWins() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var current = usb.id
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { devices },
+                                        current: { current }, select: { writes.append($0) })
+        router.setEnabled(true)
+        router.refresh()
+        router.setEnabled(true)
+        #expect(router.switching && writes == [mic.id])
+        current = mic.id
+        router.refresh()
+        #expect(router.enabled && !router.switching)
+        #expect(router.previousUID == usb.uid)
+        current = headset.id
+        router.refresh()
+        router.release()
+        #expect(!router.enabled && writes == [mic.id])
+    }
+
+    @Test func quitDuringPendingSelectionReversesIt() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { devices },
+                                        current: { usb.id }, select: { writes.append($0) })
+        router.setEnabled(true)
+        router.release()
+        #expect(writes == [mic.id, usb.id])
+    }
+
+    @Test func onlyAnExplicitRestoreOrStoppingTheProducerLeavesTheVirtualMic() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var current = usb.id
+        var all = devices
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { all },
+                                        current: { current }, select: { writes.append($0); current = $0 })
+        router.setEnabled(true)
+        router.refresh()
+        #expect(writes == [mic.id])
+        router.setEnabled(false)
+        #expect(writes == [mic.id, usb.id])
+        current = mic.id
+        all.removeAll { $0 == usb }
+        router.refresh()
+        #expect(router.enabled && writes.count == 2)
+        router.release()
+        #expect(writes == [mic.id, usb.id, headset.id])
+    }
+
+    @Test func keepTheActiveMicUntilItDisappears() {
+        func source(_ all: [AudioDevice], _ current: AudioDeviceID?, _ preferred: String = "") -> AudioDeviceID? {
+            physicalSource(in: all, preferred: preferred, current: current, candidates: [headset.uid],
+                           avoidBluetooth: true, lidClosed: false)
+        }
+        #expect(source(devices, nil) == usb.id)
+        #expect(source(devices, nil, headset.uid) == headset.id)
+        #expect(source(devices, usb.id, headset.uid) == headset.id)
+        #expect(source(devices, headset.id) == headset.id)
+        #expect(source([mic, cable, usb], headset.id, headset.uid) == nil)
+        #expect(source([mic, cable, headset], usb.id) == headset.id)
+        #expect(source([mic, cable], mic.id) == nil)
+    }
+
+    @Test func aClosedLidMakesTheInternalMicUnavailableEvenWhenItIsTheSystemDefault() {
+        let builtIn = AudioDevice(id: 5, uid: "internal", name: "Internal", inputs: true, outputs: false,
+                                  transport: kAudioDeviceTransportTypeBuiltIn)
+        func source(_ all: [AudioDevice], _ current: AudioDeviceID?, closed: Bool, preferred: String = "") -> AudioDeviceID? {
+            physicalSource(in: all, preferred: preferred, current: current, candidates: [builtIn.uid],
+                           avoidBluetooth: true, lidClosed: closed)
+        }
+        let docked = devices + [builtIn]
+        #expect(source(docked, nil, closed: false) == builtIn.id)
+        #expect(source(docked, nil, closed: true) == usb.id)
+        #expect(source(docked, builtIn.id, closed: true) == usb.id)
+        #expect(source(docked, usb.id, closed: false) == usb.id)
+        #expect(source(docked, builtIn.id, closed: true, preferred: builtIn.uid) == nil)
+        #expect(source(docked, nil, closed: true, preferred: headset.uid) == headset.id)
+        #expect(source([mic, cable, builtIn], nil, closed: true) == nil)
+    }
 }
 
-@MainActor @Test func turningOffOrQuittingAlwaysLeavesCleanMyMicEvenIfPickedManually() {
-    let suite = "dev.vaze.CleanMyMic.tests." + UUID().uuidString
-    let prefs = UserDefaults(suiteName: suite)!
-    defer { prefs.removePersistentDomain(forName: suite) }
-    let mic = AudioDevice(id: 1, uid: micUID, name: "CleanMyMic", inputs: true, outputs: false)
-    let cable = AudioDevice(id: 2, uid: cableUID, name: "Cable", inputs: false, outputs: true)
-    let macMic = AudioDevice(id: 3, uid: "builtin", name: "MacBook Pro Microphone", inputs: true, outputs: false)
-    let airpods = AudioDevice(id: 4, uid: "airpods", name: "AirPods Pro", inputs: true, outputs: true)
-    var current = mic.id  // user manually picked CleanMyMic in Sound settings while useSystemInput is off
-    var writes: [AudioDeviceID] = []
-    let router = SystemInputRouting(defaults: prefs, devices: { [mic, cable, macMic, airpods] },
-                                    current: { current }, select: { writes.append($0); current = $0 })
-    // While cleanup is ON and useSystemInput is OFF, respect the manual Sound settings choice
-    router.update(cleanupOn: true, preferredInputUID: "airpods")
-    #expect(writes.isEmpty && current == mic.id)
-    // Toggling CleanMyMic OFF switches Sound settings away to the user's chosen physical mic (AirPods)
-    router.update(cleanupOn: false, preferredInputUID: "airpods")
-    #expect(writes == [airpods.id] && current == airpods.id)
-    // If the user picks CleanMyMic again manually and quits, quit also switches away (falling back to Mac mic when AirPods aren't chosen)
-    current = mic.id
-    router.update(cleanupOn: false, preferredInputUID: "", release: true)
-    #expect(writes == [airpods.id, macMic.id] && current == macMic.id)
-}
-
-@Test func restorePrefersChosenPhysicalMicOverStaleSavedInput() {
-    let mic = AudioDevice(id: 1, uid: micUID, name: "CleanMyMic", inputs: true, outputs: false)
-    let macMic = AudioDevice(id: 2, uid: "mac", name: "MacBook Pro Microphone", inputs: true, outputs: false)
-    let airpods = AudioDevice(id: 3, uid: "airpods", name: "AirPods Pro", inputs: true, outputs: true)
-    let devices = [mic, macMic, airpods]
-    // Previous system input was MacBook, but user switched to AirPods inside CleanMyMic -> turning Off restores AirPods
-    let change = SystemInputChange.decide(current: mic, devices: devices, previousUID: "mac",
-                                          preferredInputUID: "airpods", enabled: false, allowClaim: false,
-                                          leaveVirtualInput: true)
-    #expect(change == .restore(airpods.id))
-    // If chosen AirPods are disconnected, falls back to previous saved MacBook mic
-    let fallback = SystemInputChange.decide(current: mic, devices: [mic, macMic], previousUID: "mac",
-                                            preferredInputUID: "airpods", enabled: false, allowClaim: false,
-                                            leaveVirtualInput: true)
-    #expect(fallback == .restore(macMic.id))
-}
-
-@Test func onlyABluetoothMicDelaysTheOutput() {
-    // The wait is for a headset changing to its call profile; on any other mic it was 300 ms of silence per open.
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeBluetooth) == 0.3)
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeBluetoothLE) == 0.3)
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeBuiltIn) == 0)
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeUSB) == 0)
-    #expect(outputDelay(micTransport: nil) == 0)
+@Test func bluetoothAndBuiltinHaveTheSameDirectStreamContract() throws {
+    for rate in [16000.0, 24000.0, 44100.0, 48000.0] {
+        let format = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 4,
+            mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+        let stream = try StreamFormat(format)
+        #expect(stream.rate == rate)
+        #expect(stream.channels == 1)
+    }
 }
 
 @Test func nonBluetoothFallbackPrefersWiredOverBuiltInOverContinuity() {
@@ -215,122 +452,6 @@ import Testing
     #expect(nonBluetoothMicrophoneSource([], in: [virtual, airpods, bleHeadset]) == nil)
 }
 
-@Test func avoidBluetoothDecisionsRespectOptInAndSystemOwnership() {
-    let mic = AudioDevice(id: 1, uid: micUID, name: "CleanMyMic", inputs: true, outputs: false,
-                          transport: kAudioDeviceTransportTypeUSB)
-    let cable = AudioDevice(id: 2, uid: cableUID, name: "Cable", inputs: false, outputs: true,
-                            transport: kAudioDeviceTransportTypeUSB)
-    let macMic = AudioDevice(id: 3, uid: "mac", name: "MacBook Pro Microphone", inputs: true, outputs: false,
-                             transport: kAudioDeviceTransportTypeBuiltIn)
-    let studio = AudioDevice(id: 4, uid: "xdr", name: "Studio Display XDR Microphone", inputs: true, outputs: false,
-                             transport: kAudioDeviceTransportTypeUSB)
-    let airpods = AudioDevice(id: 5, uid: "airpods", name: "AirPods Pro", inputs: true, outputs: false,
-                              transport: kAudioDeviceTransportTypeBluetooth)
-    let devices = [mic, cable, macMic, studio, airpods]
-
-    // Off by default: never touches Bluetooth input
-    #expect(SystemInputChange.decide(current: airpods, devices: devices, previousUID: nil,
-                                     enabled: false, allowClaim: false, avoidBluetoothInput: false) == .none)
-    // On: switches away from AirPods to wired external first, even when cleanup is off
-    #expect(SystemInputChange.decide(current: airpods, devices: devices, previousUID: nil,
-                                     enabled: false, allowClaim: false, leaveVirtualInput: true,
-                                     avoidBluetoothInput: true) == .avoidBluetooth(studio.id))
-    // On: never overrides a non-Bluetooth input (e.g. manual MacBook mic while docked)
-    #expect(SystemInputChange.decide(current: macMic, devices: devices, previousUID: nil,
-                                     enabled: false, allowClaim: false, avoidBluetoothInput: true) == .none)
-    // On: never switches when quitting or when only Bluetooth exists
-    #expect(SystemInputChange.decide(current: airpods, devices: devices, previousUID: nil,
-                                     enabled: false, allowClaim: false, avoidBluetoothInput: true, releasing: true) == .none)
-    #expect(SystemInputChange.decide(current: airpods, devices: [mic, cable, airpods], previousUID: nil,
-                                     enabled: false, allowClaim: false, avoidBluetoothInput: true) == .none)
-    // When CleanMyMic owns default input and AirPods connect, reclaim CleanMyMic instead of dropping ownership
-    #expect(SystemInputChange.decide(current: airpods, devices: devices, previousUID: "xdr",
-                                     enabled: true, allowClaim: false, avoidBluetoothInput: true) == .claim(mic.id, previousUID: "xdr"))
-    // Turning CleanMyMic off never restores AirPods when avoidBluetoothInput is enabled
-    #expect(SystemInputChange.decide(current: mic, devices: devices, previousUID: "airpods",
-                                     preferredInputUID: "airpods", enabled: false, allowClaim: false,
-                                     leaveVirtualInput: true, avoidBluetoothInput: true) == .restore(studio.id))
-}
-
-@MainActor @Test func avoidBluetoothSwitchesOnDockUndockAndRemembersLocalMic() {
-    let suite = "dev.vaze.CleanMyMic.tests." + UUID().uuidString
-    let prefs = UserDefaults(suiteName: suite)!
-    defer { prefs.removePersistentDomain(forName: suite) }
-    let mic = AudioDevice(id: 1, uid: micUID, name: "CleanMyMic", inputs: true, outputs: false,
-                          transport: kAudioDeviceTransportTypeUSB)
-    let cable = AudioDevice(id: 2, uid: cableUID, name: "Cable", inputs: false, outputs: true,
-                            transport: kAudioDeviceTransportTypeUSB)
-    let macMic = AudioDevice(id: 3, uid: "mac", name: "MacBook Pro Microphone", inputs: true, outputs: false,
-                             transport: kAudioDeviceTransportTypeBuiltIn)
-    let studio = AudioDevice(id: 4, uid: "xdr", name: "Studio Display XDR Microphone", inputs: true, outputs: false,
-                             transport: kAudioDeviceTransportTypeUSB)
-    let airpods = AudioDevice(id: 5, uid: "airpods", name: "AirPods Pro", inputs: true, outputs: false,
-                              transport: kAudioDeviceTransportTypeBluetooth)
-
-    var available = [mic, cable, macMic, studio, airpods]
-    var current = airpods.id
-    var writes: [AudioDeviceID] = []
-    let router = SystemInputRouting(defaults: prefs, devices: { available },
-                                    current: { current }, select: { writes.append($0); current = $0 })
-
-    // Default off: AirPods stay default
-    router.update(cleanupOn: true)
-    #expect(writes.isEmpty && current == airpods.id)
-
-    // Enable: immediately switches away from AirPods to Studio Display XDR
-    router.setAvoidBluetoothInput(true, cleanupOn: true)
-    #expect(writes == [studio.id] && current == studio.id)
-
-    // Undock Studio Display XDR -> macOS falls back to AirPods -> immediately switches to MacBook Pro Mic
-    available = [mic, cable, macMic, airpods]
-    current = airpods.id
-    router.update(cleanupOn: false)  // still protects even with cleanup toggled off
-    #expect(writes == [studio.id, macMic.id] && current == macMic.id)
-
-    // Redock, manually pick MacBook Pro Mic, then AirPods reconnect -> remembers MacBook Pro Mic
-    available = [mic, cable, macMic, studio, airpods]
-    current = macMic.id
-    router.update(cleanupOn: true)
-    current = airpods.id
-    router.update(cleanupOn: true)
-    #expect(writes == [studio.id, macMic.id, macMic.id] && current == macMic.id)
-
-    // Turn off: user can now use AirPods mic freely
-    router.setAvoidBluetoothInput(false, cleanupOn: true)
-    current = airpods.id
-    router.update(cleanupOn: true)
-    #expect(writes == [studio.id, macMic.id, macMic.id] && current == airpods.id)
-}
-
-@MainActor @Test func avoidBluetoothHandlesPendingCoreAudioWriteAndVanishedTarget() {
-    let suite = "dev.vaze.CleanMyMic.tests." + UUID().uuidString
-    let prefs = UserDefaults(suiteName: suite)!
-    defer { prefs.removePersistentDomain(forName: suite) }
-    let macMic = AudioDevice(id: 3, uid: "mac", name: "MacBook Pro Microphone", inputs: true, outputs: false,
-                             transport: kAudioDeviceTransportTypeBuiltIn)
-    let studio = AudioDevice(id: 4, uid: "xdr", name: "Studio Display XDR Microphone", inputs: true, outputs: false,
-                             transport: kAudioDeviceTransportTypeUSB)
-    let airpods = AudioDevice(id: 5, uid: "airpods", name: "AirPods Pro", inputs: true, outputs: false,
-                              transport: kAudioDeviceTransportTypeBluetooth)
-
-    var available = [macMic, studio, airpods]
-    let current = airpods.id
-    var writes: [AudioDeviceID] = []
-    // Async CoreAudio mock: select does not update current immediately
-    let router = SystemInputRouting(defaults: prefs, devices: { available },
-                                    current: { current }, select: { writes.append($0) })
-
-    router.setAvoidBluetoothInput(true, cleanupOn: true)
-    #expect(writes == [studio.id])
-    // Duplicate CoreAudio callback before switch settles does not write again
-    router.update(cleanupOn: true)
-    #expect(writes == [studio.id])
-    // Target disappears before CoreAudio finishes switching -> immediately retries with MacBook Pro Mic
-    available = [macMic, airpods]
-    router.update(cleanupOn: true)
-    #expect(writes == [studio.id, macMic.id])
-}
-
 @Test func appLogWritesAndRotatesAtSizeLimit() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cmm-log-test-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -351,4 +472,13 @@ import Testing
     #expect(transportTag(kAudioDeviceTransportTypeUSB) == "usb")
     #expect(transportTag(kAudioDeviceTransportTypeBuiltIn) == "bltn")
     #expect(transportTag(nil) == "none")
+}
+
+@Test func headphonePreviewRequiresPositiveEvidenceForEveryStream() {
+    #expect(confirmedHeadphoneTerminals([kAudioStreamTerminalTypeHeadphones]))
+    #expect(confirmedHeadphoneTerminals([0x0302]))
+    #expect(!confirmedHeadphoneTerminals([0x0301]))
+    #expect(!confirmedHeadphoneTerminals([kAudioStreamTerminalTypeHeadphones, kAudioStreamTerminalTypeSpeaker]))
+    #expect(!confirmedHeadphoneTerminals([0]))
+    #expect(!confirmedHeadphoneTerminals([]))
 }

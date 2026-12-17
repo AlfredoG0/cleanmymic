@@ -1,0 +1,11 @@
+VoxLock 1.1.1
+https://github.com/arbazsiddiqui/voxlock
+
+Unmodified ONNX models from the sherpa-onnx-models release
+https://github.com/arbazsiddiqui/voxlock/releases/tag/sherpa-onnx-models
+
+voxlock_enroll.onnx
+voxlock_chunk_int8_full.onnx
+
+Apache License 2.0 (Apache-2.0)
+The full license is in LICENSE.txt and the model hashes are in SHA256SUMS.txt
