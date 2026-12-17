@@ -98,7 +98,7 @@ if [ "$action" = --local ]; then
   plutil -replace CFBundleExecutable -string "$executable" "$plist"
   plutil -replace CFBundleIdentifier -string "$identifier" "$plist"
   plutil -replace CFBundleShortVersionString -string 0.3.0 "$plist"
-  plutil -replace CFBundleVersion -string 5 "$plist"
+  plutil -replace CFBundleVersion -string 6 "$plist"
   identity=''
 else
   mkdir "$work/model"

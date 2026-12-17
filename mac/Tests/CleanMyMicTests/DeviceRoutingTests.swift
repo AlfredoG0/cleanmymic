@@ -163,7 +163,112 @@ import Testing
             current = headset.id
             router.observeConnection(preferred: scenario == "different-selection" ? usb.uid : headset.uid,
                                      snapshot: all, now: 4)
-            #expect(writes.isEmpty, "unexpected change in \\(scenario)")
+            #expect(writes.isEmpty, "unexpected change in \(scenario)")
+        }
+    }
+
+    @Test func incompleteHeadsetMetadataDoesNotEstablishADisconnect() {
+        let unknownTransport = AudioDevice(id: headset.id, uid: headset.uid, name: headset.name,
+                                           inputs: true, outputs: false)
+        let noInput = AudioDevice(id: headset.id, uid: headset.uid, name: headset.name,
+                                  inputs: false, outputs: true, transport: headset.transport)
+        let unknownUID = AudioDevice(id: headset.id, uid: "", name: headset.name,
+                                     inputs: true, outputs: false, transport: headset.transport)
+        let duplicate = AudioDevice(id: 82, uid: headset.uid, name: headset.name,
+                                    inputs: true, outputs: false, transport: headset.transport)
+        for incomplete in [[unknownTransport], [noInput], [unknownUID], [headset, duplicate]] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var current = mic.id
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                            select: { writes.append($0) })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb] + incomplete, now: 1)
+            current = headset.id
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+            #expect(writes.isEmpty)
+        }
+    }
+
+    @Test func intermediateInputOverrideOrUnknownInputCancelsReconnect() {
+        for intermediate in [usb.id, nil, AudioDeviceID(900)] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var current: AudioDeviceID? = mic.id
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                            select: { writes.append($0) })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+            current = intermediate
+            router.refresh(snapshot: devices)
+            current = headset.id
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+            #expect(writes.isEmpty)
+        }
+    }
+
+    @Test func ambiguousReturnCannotRestoreTheMacInput() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var current = mic.id
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                        select: { writes.append($0) })
+        router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+        router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+        let duplicate = AudioDevice(id: 82, uid: headset.uid, name: headset.name,
+                                    inputs: true, outputs: false, transport: headset.transport)
+        current = headset.id
+        router.observeConnection(preferred: headset.uid, snapshot: devices + [duplicate], now: 2)
+        router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2.05)
+        #expect(writes.isEmpty)
+    }
+
+    @Test func transientManualSelectionOnAnyReadPreventsAnAutomaticWrite() {
+        for badRead in 0...4 {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var returned = false
+            var readIndex = 0
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: {
+                guard returned else { return mic.id }
+                readIndex += 1
+                return readIndex == badRead ? usb.id : headset.id
+            }, select: { writes.append($0) })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+            returned = true
+            router.refresh(snapshot: devices, observedInput: badRead == 0 ? usb.id : headset.id)
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+            router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2.1)
+            #expect(writes.isEmpty, "overrode selection on read \(badRead)")
+        }
+    }
+
+    @Test func inputNotificationsSurviveDeviceListDebounce() {
+        for alreadyListed in [false, true] {
+            for earlierChoice in [usb.uid, "", nil, mic.uid, headset.uid] {
+                let prefs = UserDefaults(suiteName: suite)!
+                defer { prefs.removePersistentDomain(forName: suite) }
+                var current = mic.id
+                var writes: [AudioDeviceID] = []
+                let router = SystemInputRouting(defaults: prefs, devices: { devices }, current: { current },
+                                                select: { writes.append($0); current = $0 })
+                router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+                router.observeConnection(preferred: headset.uid, snapshot: [mic, cable, usb], now: 1)
+                if alreadyListed {
+                    router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2)
+                }
+                router.noteDefaultInput(earlierChoice)
+                router.noteDefaultInput(headset.uid)
+                current = headset.id
+                router.observeConnection(preferred: headset.uid, snapshot: devices, now: 2.05)
+                let eligible = earlierChoice == mic.uid || earlierChoice == headset.uid
+                #expect(writes == (eligible ? [mic.id] : []))
+            }
         }
     }
 

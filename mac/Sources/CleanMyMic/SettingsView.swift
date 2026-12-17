@@ -140,8 +140,9 @@ struct SettingsView: View {
 
     @ViewBuilder private var about: some View {
         Section {
-            LabeledContent(text("版本", "Version"),
-                           value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–"
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "–"
+            LabeledContent(text("版本", "Version"), value: "\(PanelText.applicationName) \(version) (\(build))")
             LabeledContent(controller.speakerAvailable ? text("普通降噪模型", "Standard model") : text("模型", "Model"),
                            value: modelDisplayName(controller.model))
             LabeledContent(text("处理方式", "Processing"), value: text("仅在本机处理，无需账号或云端", "On-device, no account or cloud"))

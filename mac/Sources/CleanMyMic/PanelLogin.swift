@@ -59,7 +59,8 @@ struct PanelLoginView: View {
             } else if login.status == .requiresApproval {
                 Text(text("登录项尚未获准，请在系统设置中允许启动", "Allow \(PanelText.applicationName) in Login Items to enable it"))
             } else if login.status == .notFound {
-                Text(text("系统未找到此应用的登录项服务", "Login item service unavailable"))
+                Text(text("暂时无法设置登录时启动，仍可手动打开应用",
+                          "Login item unavailable. You can still open the app manually"))
             }
         }
         .onAppear { login.refresh(SMAppService.mainApp.status) }

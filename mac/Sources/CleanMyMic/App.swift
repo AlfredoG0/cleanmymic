@@ -387,7 +387,14 @@ final class Controller {
         let defOut = devices.first { $0.id == headphones }
         let micList = devices.filter(\.isMicrophoneSource).map { deviceSummary($0) }.joined(separator: ", ")
         AppLog.shared.info("app", "launch v=\(version) model=\(model) enabled=\(noiseRemoval) polish=\(studioPolish) aec=\(echoCancellation) useSystemInput=\(systemRouting.enabled) avoidBT=\(avoidBluetoothInput) defaultIn=\(deviceSummary(defIn)) defaultOut=\(deviceSummary(defOut)) mics=[\(micList)]")
-        watch(kAudioHardwarePropertyDefaultInputDevice) { [weak self] in Task { @MainActor in self?.topologyChanged() } }
+        watch(kAudioHardwarePropertyDefaultInputDevice) { [weak self] in
+            // The listener runs on the main queue. Record the choice now and
+            // coalesce only the more expensive device scan and pipeline work.
+            MainActor.assumeIsolated {
+                self?.systemRouting.noteDefaultInput(defaultDevice(input: true).map(deviceUID))
+                self?.topologyChanged()
+            }
+        }
         watch(kAudioHardwarePropertyDevices) { [weak self] in Task { @MainActor in self?.topologyChanged() } }
         watch(kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in Task { @MainActor in self?.outputChanged() } }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
@@ -474,10 +481,14 @@ final class Controller {
     private var mix: Float { (testing ? testCleaned : noiseRemoval) ? Float(strength) : 0 }
 
     private func source(keepCurrent: Bool = true) -> AudioDeviceID? {
-        let systemInput = defaultDevice(input: true)
-        let system = devices.first { $0.id == systemInput }?.uid
+        var candidates: [String?] = []
+        if inputUID.isEmpty {
+            let systemInput = defaultDevice(input: true)
+            let system = devices.first { $0.id == systemInput }?.uid
+            candidates = [system, systemRouting.previousUID, systemRouting.lastNonBluetoothUID]
+        }
         return physicalSource(in: devices, preferred: inputUID, current: keepCurrent && isRunning ? cleaning : nil,
-                              candidates: [system, systemRouting.previousUID, systemRouting.lastNonBluetoothUID],
+                              candidates: candidates,
                               avoidBluetooth: avoidBluetoothInput, lidClosed: lidClosed)
     }
 
@@ -524,7 +535,7 @@ final class Controller {
             lastDeviceSnapshot = snapshot
             AppLog.shared.info("routing", "devicesChanged \(snapshot)")
         }
-        systemRouting.refresh(snapshot: devices)
+        systemRouting.refresh(snapshot: devices, observedInput: systemInput)
         if !testing && !isEnrollingSpeaker && !producerConflict &&
             AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
             systemRouting.observeConnection(preferred: inputUID, snapshot: devices)
