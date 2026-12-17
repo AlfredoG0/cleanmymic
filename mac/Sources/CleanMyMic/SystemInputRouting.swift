@@ -2,8 +2,8 @@ import CoreAudio
 import Foundation
 import Observation
 
-/// A one-time choice in Sound, independent of the cleanup switch. A device
-/// notification can confirm a request, but it can never initiate another one.
+/// By default, only the user changes the Mac input. An explicit per-headset
+/// preference permits one correction after a witnessed disconnect/reconnect.
 @Observable
 final class SystemInputRouting {
     private let defaults: UserDefaults
@@ -12,6 +12,11 @@ final class SystemInputRouting {
     private let selectInput: (AudioDeviceID) throws -> Void
     private var pending: (from: AudioDeviceID, to: AudioDeviceID)?
     private var confirmation: Task<Void, Never>?
+    private enum ReconnectPhase {
+        case idle, connected, missing, returned(deadline: TimeInterval)
+    }
+    private var phase = ReconnectPhase.idle
+    private(set) var reconnectUID: String?
     private(set) var lastNonBluetoothUID: String?
     private(set) var known = false
     private(set) var enabled = false
@@ -26,6 +31,7 @@ final class SystemInputRouting {
         availableDevices = devices
         currentInput = current
         selectInput = select
+        reconnectUID = defaults.string(forKey: "restoreOnReconnectUID")
         // An old opt-in must never cause a new write on login or wake.
         defaults.removeObject(forKey: "useSystemInput")
         defaults.removeObject(forKey: "restoringTo")
@@ -52,12 +58,69 @@ final class SystemInputRouting {
         }
     }
 
+    func setReconnect(_ value: Bool, preferred: String, snapshot: [AudioDevice]) {
+        phase = .idle
+        reconnectUID = value && !preferred.isEmpty ? preferred : nil
+        defaults.set(reconnectUID, forKey: "restoreOnReconnectUID")
+        observeConnection(preferred: preferred, snapshot: snapshot)
+    }
+
+    func resetConnection() { phase = .idle }
+
+    /// Device IDs can change across pairing events. Never infer eligibility from
+    /// a name, an old preference at launch, an arbitrary input change or a timer.
+    func observeConnection(preferred: String, snapshot: [AudioDevice],
+                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard !preferred.isEmpty, preferred == reconnectUID, !switching,
+              cleanMicOutput(in: snapshot) != nil, let current = currentInput(),
+              let selected = snapshot.first(where: { $0.id == current && $0.inputs }) else {
+            phase = .idle
+            return
+        }
+        let headset = snapshot.first { $0.uid == preferred && $0.isMicrophoneSource && $0.isBluetooth }
+        if selected.uid == micUID {
+            switch (phase, headset != nil) {
+            case (.missing, true):
+                // HAL can report the new device before it moves the default input.
+                phase = .returned(deadline: now + 0.75)
+            case (.returned(let deadline), true) where now <= deadline:
+                break
+            case (_, true):
+                phase = .connected
+            case (.idle, false):
+                break
+            case (_, false):
+                phase = .missing
+            }
+            return
+        }
+        let eligible: Bool
+        switch phase {
+        case .missing: eligible = true
+        case .returned(let deadline): eligible = now <= deadline
+        case .idle, .connected: eligible = false
+        }
+        // Consume the edge before a write. Failures do not trigger retries.
+        phase = .idle
+        guard eligible, let headset, headset.id == current, selected.uid == preferred else { return }
+        apply(true, expectedSource: headset)
+    }
+
     func setEnabled(_ value: Bool) {
+        phase = .idle
+        apply(value, expectedSource: nil)
+    }
+
+    private func apply(_ value: Bool, expectedSource: AudioDevice?) {
         refresh()
         guard known, !switching, value != enabled else { return }
         let all = availableDevices()
         guard let id = currentInput(), let current = all.first(where: { $0.id == id && $0.inputs && !$0.uid.isEmpty }),
               (current.uid == micUID) != value else { return }
+        if let expectedSource {
+            guard current.id == expectedSource.id, current.uid == expectedSource.uid,
+                  current.isBluetooth, current.isMicrophoneSource else { return }
+        }
         let target: AudioDeviceID?
         if value {
             target = cleanMicOutput(in: all) == nil ? nil : all.first(where: { $0.uid == micUID })?.id
@@ -97,6 +160,7 @@ final class SystemInputRouting {
     /// Quit and unrecoverable failure stop the producer. Never leave the Mac
     /// listening to a dead cable or override a subsequent manual selection.
     func release(anotherProducer: Bool = false) {
+        phase = .idle
         guard !anotherProducer else { return }
         refresh()
         if let pending {

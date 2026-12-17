@@ -50,6 +50,12 @@ struct SettingsView: View {
 
     @ViewBuilder private var cleanup: some View {
         let speakerMode = SpeakerControlMode(controller)
+        if speakerMode != .unavailable {
+            Section {
+                SpeakerControls(controller: controller, inSettings: true)
+                    .onDisappear { controller.closeEnrollmentSurface(.settings) }
+            }
+        }
         Section {
             PanelRouteView(controller: controller)
                 .disabled(speakerMode == .enrolling)
@@ -64,11 +70,6 @@ struct SettingsView: View {
         } footer: {
             Text(text("有助于保持耳机的立体声效果，下次自动选择时生效，仍可在菜单中手动选择蓝牙麦克风",
                       "Helps keep headphone audio in stereo. Only affects the next automatic mic choice. You can still pick a Bluetooth mic in the menu"))
-        }
-        if speakerMode != .unavailable {
-            Section {
-                SpeakerControls(controller: controller, inSettings: true)
-            }
         }
         ordinaryCleanup
             .disabled(!speakerMode.usesOrdinaryControls)

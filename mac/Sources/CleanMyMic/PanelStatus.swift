@@ -126,6 +126,18 @@ struct PanelRouteView: View {
                 }
             }
             .controlSize(.small)
+            if !controller.inputUID.isEmpty && (routing.reconnectUID == controller.inputUID ||
+                controller.microphones.contains(where: { $0.uid == controller.inputUID && $0.isBluetooth })) {
+                Toggle(text("耳机重连时恢复 CleanMyMic", "Restore CleanMyMic on reconnect"),
+                       isOn: Binding(get: { routing.reconnectUID == controller.inputUID }, set: { desired in
+                           routing.setReconnect(desired, preferred: controller.inputUID, snapshot: controller.devices)
+                       }))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .disabled(controller.producerConflict || routing.switching)
+                    .help(text("仅限断开前已设为默认，重连瞬间改回这副耳机原声时，只恢复一次",
+                               "Only if CleanMyMic was the default before this headset disconnected. Restore once if the headset takes over on reconnect"))
+            }
             if let error = routing.error {
                 Text(text.message(error)).font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)

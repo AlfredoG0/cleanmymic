@@ -96,6 +96,107 @@ import Testing
     var devices: [AudioDevice] { [mic, cable, usb, headset] }
     let suite = "dev.vaze.CleanMyMic.tests." + UUID().uuidString
 
+    @Test func onlyTheReturningPinnedHeadsetCanRestoreThePreviouslySelectedVirtualMicOnce() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let returned = AudioDevice(id: 81, uid: headset.uid, name: "Renamed", inputs: true, outputs: false,
+                                   transport: kAudioDeviceTransportTypeBluetooth)
+        var all = devices
+        var current = mic.id
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { all }, current: { current },
+                                        select: { writes.append($0); current = $0 })
+        router.setReconnect(true, preferred: headset.uid, snapshot: all)
+        func observe(_ time: TimeInterval) {
+            router.observeConnection(preferred: headset.uid, snapshot: all, now: time)
+        }
+        all.removeAll { $0 == headset }
+        observe(1)
+        observe(180)
+        all.append(returned)
+        observe(181)
+        current = returned.id
+        observe(181.15)
+        #expect(current == mic.id && writes == [mic.id])
+        observe(181.18)
+        current = returned.id
+        observe(181.20)
+        observe(186)
+        #expect(current == returned.id && writes == [mic.id])
+        // A second disconnect starts with the user's direct selection.
+        all.removeAll { $0 == returned }
+        current = mic.id
+        observe(190)
+        all.append(returned)
+        current = returned.id
+        observe(191)
+        #expect(writes == [mic.id])
+    }
+
+    @Test func reconnectGuardDoesNotActOnStartupOtherInputsOrLateChanges() {
+        for scenario in ["launch", "late", "usb", "old-id", "opt-out", "missing-cable", "different-selection", "wake"] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var all = devices
+            var current = mic.id
+            var writes: [AudioDeviceID] = []
+            let router = SystemInputRouting(defaults: prefs, devices: { all }, current: { current },
+                                            select: { writes.append($0) })
+            if scenario == "launch" { all.removeAll { $0 == headset } }
+            router.setReconnect(true, preferred: headset.uid, snapshot: all)
+            all.removeAll { $0 == headset }
+            router.observeConnection(preferred: headset.uid, snapshot: all, now: 1)
+            if scenario == "usb" {
+                current = usb.id
+                router.observeConnection(preferred: headset.uid, snapshot: all, now: 2)
+            }
+            if scenario == "opt-out" { router.setReconnect(false, preferred: headset.uid, snapshot: all) }
+            if scenario == "wake" { router.resetConnection() }
+            if scenario == "old-id" {
+                all.append(AudioDevice(id: headset.id, uid: "other", name: headset.name, inputs: true,
+                                       outputs: false, transport: kAudioDeviceTransportTypeBluetooth))
+            } else {
+                all.append(headset)
+            }
+            if scenario == "missing-cable" { all.removeAll { $0 == cable } }
+            if scenario == "late" { router.observeConnection(preferred: headset.uid, snapshot: all, now: 3) }
+            current = headset.id
+            router.observeConnection(preferred: scenario == "different-selection" ? usb.uid : headset.uid,
+                                     snapshot: all, now: 4)
+            #expect(writes.isEmpty, "unexpected change in \\(scenario)")
+        }
+    }
+
+    @Test func reconnectConsumesOneAttemptEvenWhenTheWriteFailsOrTheSourceChanges() {
+        for selectionChanged in [false, true] {
+            let prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            var current = mic.id
+            var all = devices
+            var attempts = 0
+            var reads = 0
+            let router = SystemInputRouting(defaults: prefs, devices: { all }, current: {
+                reads += 1
+                if selectionChanged && reads == 2 { current = usb.id }
+                return current
+            }, select: { _ in
+                attempts += 1
+                throw AudioError.defaultInput
+            })
+            router.setReconnect(true, preferred: headset.uid, snapshot: devices)
+            all.removeAll { $0 == headset }
+            router.observeConnection(preferred: headset.uid, snapshot: all, now: 1)
+            all = devices
+            current = headset.id
+            reads = 0
+            for index in 2...10 {
+                router.observeConnection(preferred: headset.uid, snapshot: all, now: Double(index))
+            }
+            #expect(attempts == (selectionChanged ? 0 : 1))
+            #expect(current == (selectionChanged ? usb.id : headset.id))
+        }
+    }
+
     @Test func upgradeAndBluetoothChangesNeverClaimTheMacInput() {
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }

@@ -38,7 +38,7 @@ struct CleanMyMicApp: App {
             SettingsView(controller: controller)
         }
         .windowResizability(.contentSize)
-        .defaultLaunchBehavior(.suppressed)  // opened from the menu, never at launch
+        .defaultLaunchBehavior(CommandLine.arguments.contains("--settings") ? .presented : .suppressed)
     }
 }
 
@@ -77,6 +77,7 @@ final class Controller {
     private var speakerProfile: SpeakerProfile?
     private var enrollmentTask: Task<Void, Never>?
     private var enrollmentID = 0
+    private(set) var enrollmentSurface: EnrollmentSurface?
     private var enrollmentInterlock = EnrollmentInterlock()
     private var retiringEnrollment: Task<Void, Never>?
     private var useSpeaker = false
@@ -106,6 +107,7 @@ final class Controller {
             retiringEnrollment = enrollmentTask
         }
         enrollmentID += 1
+        enrollmentSurface = nil
         enrollmentTask?.cancel()
         enrollmentTask = nil
         speakerFailure = nil
@@ -120,11 +122,16 @@ final class Controller {
         return try SpeakerProfile(directory: directory, reference: reference)
     }
 
-    func enrollSpeaker() {
+    func closeEnrollmentSurface(_ surface: EnrollmentSurface) {
+        if isEnrollingSpeaker && surface == enrollmentSurface { clearSpeaker() }
+    }
+
+    func enrollSpeaker(from surface: EnrollmentSurface) {
         guard canEnrollSpeaker, let device = cleaning, let publicMic = observedMic, let directory = speakerDirectory,
               let uid = devices.first(where: { $0.id == device && $0.isMicrophoneSource })?.uid else { return }
         clearSpeaker()
         let id = enrollmentID
+        enrollmentSurface = surface
         speakerStage = .countdown(2)
         let previousEnrollment = retiringEnrollment
         enrollmentTask = Task { [weak self] in
@@ -158,6 +165,7 @@ final class Controller {
                 guard enrollmentID == id, cleaning == device, !consumerActive, !Self.anotherProducer,
                       try !otherAppIsRecording(from: publicMic) else { throw StreamFailure.route }
                 speakerProfile = prepared
+                enrollmentSurface = nil
                 speakerStage = .ready
                 speakerEnabled = true
             } catch {
@@ -168,6 +176,7 @@ final class Controller {
                 if reading { micUseChanged() }
                 else { _ = enrollmentInterlock.allowsDelivery(active: false, now: ProcessInfo.processInfo.systemUptime) }
                 guard enrollmentID == id else { return }
+                enrollmentSurface = nil
                 speakerStage = .failed
                 let text = PanelText.current
                 if error as? TargetSpeaker.Failure == .invalidReference {
@@ -206,6 +215,8 @@ final class Controller {
         didSet {
             guard inputUID != oldValue else { return }
             defaults.set(inputUID, forKey: "input")
+            systemRouting.resetConnection()
+            systemRouting.observeConnection(preferred: inputUID, snapshot: devices)
             let name = devices.first { $0.uid == inputUID }?.name
             defaults.set(name, forKey: "inputName")  // to name it while it's away
             AppLog.shared.info("routing", "explicitSource=\(!inputUID.isEmpty)")
@@ -327,6 +338,7 @@ final class Controller {
         let conflict = Self.anotherProducer
         guard conflict != producerConflict else { return }
         producerConflict = conflict
+        systemRouting.resetConnection()
         if conflict && testing {
             testing = false
         } else {
@@ -410,6 +422,7 @@ final class Controller {
             MainActor.assumeIsolated { self?.checkStuck() }
         }
         prepareRecovery()
+        systemRouting.observeConnection(preferred: inputUID, snapshot: devices)
         restart()
     }
 
@@ -476,7 +489,9 @@ final class Controller {
         AppLog.shared.info("app", "didWakeNotification")
         devices = audioDevices()
         headphones = defaultDevice(input: false)
+        systemRouting.resetConnection()
         systemRouting.refresh(snapshot: devices)
+        systemRouting.observeConnection(preferred: inputUID, snapshot: devices)
         if testing { testing = false } else { restart() }
     }
 
@@ -510,6 +525,12 @@ final class Controller {
             AppLog.shared.info("routing", "devicesChanged \(snapshot)")
         }
         systemRouting.refresh(snapshot: devices)
+        if !testing && !isEnrollingSpeaker && !producerConflict &&
+            AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            systemRouting.observeConnection(preferred: inputUID, snapshot: devices)
+        } else {
+            systemRouting.resetConnection()
+        }
         let nextSource = source()
         let nextDest = cleanMicOutput(in: devices)?.id
         let nextObserved = devices.first(where: { $0.uid == micUID })?.id

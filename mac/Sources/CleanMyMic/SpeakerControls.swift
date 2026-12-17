@@ -49,6 +49,10 @@ struct SpeakerCue {
     }
 }
 
+enum EnrollmentSurface {
+    case menu, settings
+}
+
 struct SpeakerControls: View {
     @Bindable var controller: Controller
     var inSettings = false
@@ -70,16 +74,12 @@ struct SpeakerControls: View {
                 progress(cue)
             } else if case .ready = controller.speakerStage {
                 ready
-            } else if inSettings {
-                Text(title).fontWeight(.medium)
             } else {
                 enrollment
             }
-            if inSettings {
+            if inSettings && !controller.isEnrollingSpeaker {
                 note(text("用你录入的声音作参考，尽量压低旁人的说话声",
                           "Uses your voice as a reference to reduce other voices"))
-                note(text("在菜单栏待命时点击录入，保持菜单打开，在安静处独自说 3 秒，录好后自动启用",
-                          "When idle, start setup in the menu bar. Keep it open and speak alone in a quiet place for 3 seconds. This mode turns on automatically"))
                 note(text("启用后会暂停普通降噪和耳机试听，关闭后恢复原设置，清除后需重新录入",
                           "Replaces standard cleanup and pauses mic check. Turn it off to restore your settings. Clearing removes your voice sample"))
                 note(text("录入资料仅保留在内存中，不写入磁盘，不上传，退出应用后清空",
@@ -98,9 +98,11 @@ struct SpeakerControls: View {
             Spacer(minLength: 4)
             Button(failure == nil ? text("录入 3 秒", "Record 3 s") : text("重新录入", "Try again")) {
                 guard controller.canEnrollSpeaker && !controller.isEnrollingSpeaker else { return }
-                controller.enrollSpeaker()
+                controller.enrollSpeaker(from: inSettings ? .settings : .menu)
             }
-            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("speaker-enrollment")
+            .controlSize(.regular)
             .disabled(!canEnroll)
         }
         if let failure {
@@ -108,12 +110,19 @@ struct SpeakerControls: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         if canEnroll {
-            note(text("请保持菜单打开，独自朗读，录好后自动启用",
-                      "Keep this menu open and speak alone. Turns on when ready"))
-            note(text("仅存内存，不上传，退出应用后清空",
-                      "Memory only · No uploads · Cleared on quit"))
-            note(limitations)
-        } else if !controller.needsAttention && !controller.inputUnavailable {
+            note(inSettings
+                 ? text("保持设置页打开，倒计时后在安静处独自朗读，录好后自动启用",
+                        "Keep Settings open and speak alone after the countdown. Turns on when ready")
+                 : text("请保持菜单打开，独自朗读，录好后自动启用",
+                        "Keep this menu open and speak alone. Turns on when ready"))
+            if !inSettings {
+                note(text("仅存内存，不上传，退出应用后清空",
+                          "Memory only · No uploads · Cleared on quit"))
+                note(limitations)
+            }
+        } else if controller.needsAttention || controller.inputUnavailable {
+            if inSettings { note(text.message(controller.status)) }
+        } else {
             note(text("请结束听写或试听，待命时再录入", "Stop dictation or mic check and wait for Ready"))
         }
     }
@@ -150,7 +159,9 @@ struct SpeakerControls: View {
         if let sample = cue.sample {
             Text(sample).fixedSize(horizontal: false, vertical: true)
         }
-        note(text("关闭菜单会取消录入", "Closing the menu cancels setup"))
+        note(controller.enrollmentSurface == .settings
+             ? text("离开设置页会取消录入", "Leaving Settings cancels setup")
+             : text("关闭菜单会取消录入", "Closing the menu cancels setup"))
     }
 
     private func note(_ message: String) -> some View {

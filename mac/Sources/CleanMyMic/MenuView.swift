@@ -36,7 +36,7 @@ struct MenuView: View {
             controller.panelVisible = true
         }
         .onDisappear {
-            if controller.isEnrollingSpeaker { controller.clearSpeaker() }
+            controller.closeEnrollmentSurface(.menu)
             controller.panelVisible = false
             controller.testing = false  // never leave headphone monitoring running unseen
         }
@@ -80,6 +80,12 @@ struct MenuView: View {
             }
             .padding(12)
 
+            if speakerMode != .unavailable {
+                Divider()
+                SpeakerControls(controller: controller)
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+            }
+
             Divider()
             VStack(alignment: .leading, spacing: 7) {
                 PanelRouteView(controller: controller)
@@ -101,12 +107,6 @@ struct MenuView: View {
             microphone
                 .disabled(speakerMode == .enrolling)
                 .padding(.horizontal, 12).padding(.vertical, 9)
-
-            if speakerMode != .unavailable {
-                Divider()
-                SpeakerControls(controller: controller)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-            }
 
             if controller.noiseRemoval && speakerMode.usesOrdinaryControls {
                 Divider()
