@@ -339,7 +339,15 @@ nonisolated final class EchoCanceler {
             }
         }
 
-        // 6. Never output a signal louder/worse than raw mic (smooth crossfade prevents clicks)
+        // The smoothed powers lag a mute or sudden path change by several hops. Never let
+        // the predicted echo become the output while the mic is silent or much quieter.
+        // Keep advancing the reference and training above so the next hop stays aligned.
+        guard dPow > 0, emPow <= dPow * 1.06 else {
+            blendMain = 0
+            return micHadNonFinite ? micClean : mic
+        }
+
+        // 6. Smoothly re-engage cancellation when the echo path is stable.
         let targetBlend: Float = eMainPowEMA <= dPowEMA * 1.06 + 1e-7 ? 1.0 : 0.0
         let startBlend = blendMain
         blendMain = 0.7 * blendMain + 0.3 * targetBlend
@@ -348,7 +356,12 @@ nonisolated final class EchoCanceler {
         for i in 0..<b {
             let w = startBlend + (endBlend - startBlend) * (Float(i) * invB)
             let v = w * eMain[i] + (1.0 - w) * micClean[i]
-            outFrame[i] = v.isFinite ? min(max(v, -2.0), 2.0) : micClean[i]
+            // A hardware mute or zero-padded underrun may start partway through a hop.
+            if micClean[i] == 0 {
+                outFrame[i] = 0
+            } else {
+                outFrame[i] = v.isFinite ? min(max(v, -2.0), 2.0) : micClean[i]
+            }
         }
         return outFrame
     }

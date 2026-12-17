@@ -1,0 +1,118 @@
+import SwiftUI
+
+/// Audio delivery and the system default are independent. An app can select the virtual mic directly.
+enum PanelActivity: Equatable {
+    case disconnected, attention, starting, standby
+    case waiting(testing: Bool)
+    case delivering(testing: Bool, silent: Bool)
+
+    init(disconnected: Bool, attention: Bool, starting: Bool, running: Bool, testing: Bool, signal: SignalState) {
+        if disconnected {
+            self = .disconnected
+        } else if attention {
+            self = .attention
+        } else if starting {
+            self = .starting
+        } else if !running {
+            self = .standby
+        } else {
+            switch signal {
+            case .idle, .waiting: self = .waiting(testing: testing)
+            case .silent: self = .delivering(testing: testing, silent: true)
+            case .flowing: self = .delivering(testing: testing, silent: false)
+            }
+        }
+    }
+
+    func title(_ text: PanelText) -> String {
+        switch self {
+        case .disconnected: text("所选麦克风已断开", "Selected mic disconnected")
+        case .attention: text("需要处理", "Needs attention")
+        case .starting: text("正在启动…", "Starting…")
+        case .standby: text("待命 · 暂无应用使用", "Ready · No app using this mic")
+        case .waiting(false): text("应用已接入 · 等待音频", "App connected · Waiting for audio")
+        case .waiting(true): text("耳机试听 · 等待音频", "Mic check · Waiting for audio")
+        case .delivering(false, true): text("传输中 · 当前安静", "Streaming · Quiet")
+        case .delivering(false, false): text("传输中 · 有声音", "Streaming · Signal detected")
+        case .delivering(true, true): text("耳机试听 · 当前安静", "Mic check · Quiet")
+        case .delivering(true, false): text("耳机试听 · 有声音", "Mic check · Signal detected")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .disconnected: "mic.slash"
+        case .attention: "exclamationmark.triangle"
+        case .starting, .waiting: "hourglass"
+        case .standby: "pause.circle"
+        case .delivering(true, _): "headphones"
+        case .delivering(false, true): "speaker"
+        case .delivering(false, false): "waveform"
+        }
+    }
+}
+
+enum PanelRoute: Equatable {
+    case switching, unknown, selected, unselected
+
+    init(known: Bool, enabled: Bool, switching: Bool) {
+        if switching {
+            self = .switching
+        } else if !known {
+            self = .unknown
+        } else {
+            self = enabled ? .selected : .unselected
+        }
+    }
+
+    func title(_ text: PanelText) -> String {
+        switch self {
+        case .switching: text("正在切换 Mac 输入…", "Switching Mac input…")
+        case .unknown: text("Mac 默认输入未知", "Mac input unknown")
+        case .selected: text("已设为 Mac 默认输入", "Mac default input")
+        case .unselected: text("未设为 Mac 默认输入", "Not the Mac default input")
+        }
+    }
+
+    func canChange(blocked: Bool) -> Bool {
+        // A broken producer must never prevent a return to a working physical input.
+        self == .selected || (self == .unselected && !blocked)
+    }
+}
+
+struct PanelRouteView: View {
+    let controller: Controller
+    private let text = PanelText.current
+
+    var body: some View {
+        let routing = controller.systemRouting
+        let route = PanelRoute(known: routing.known, enabled: routing.enabled, switching: routing.switching)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(route.title(text))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                switch route {
+                case .unknown:
+                    Button(text("刷新", "Refresh")) { controller.refresh() }
+                case .switching:
+                    ProgressView().controlSize(.small)
+                case .selected, .unselected:
+                    let selected = route == .selected
+                    Button(selected ? text("还原输入", "Restore input") : text("设为默认", "Set as default")) {
+                        routing.setEnabled(!selected)
+                    }
+                    .disabled(controller.producerConflict || !route.canChange(blocked: controller.needsAttention || controller.inputUnavailable || controller.status == "Starting…"))
+                    .help(selected
+                          ? text("切回上次的输入设备，若不可用则选择其他麦克风", "Return to the previous Mac input or an available microphone")
+                          : text("让跟随系统默认输入的应用使用 CleanMyMic", "Use CleanMyMic in apps set to System Default"))
+                }
+            }
+            .controlSize(.small)
+            if let error = routing.error {
+                Text(text.message(error)).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}

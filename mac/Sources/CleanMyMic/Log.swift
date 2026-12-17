@@ -5,7 +5,9 @@ import os
 
 nonisolated final class AppLog: @unchecked Sendable {
     static let defaultDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Logs/CleanMyMic", isDirectory: true)
+        .appendingPathComponent("Library/Logs", isDirectory: true)
+        .appendingPathComponent(Bundle.main.bundleIdentifier == "io.github.alfredog0.CleanMyMicLocal"
+                                ? "CleanMyMicLocal" : "CleanMyMic", isDirectory: true)
     static let defaultFileURL: URL = defaultDirectory.appendingPathComponent("cleanmymic.log")
 
     static let shared: AppLog = {
@@ -13,7 +15,9 @@ nonisolated final class AppLog: @unchecked Sendable {
         let inTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || name.contains("xctest")
             || name.contains("testing-helper")
-        return AppLog(fileURL: inTests ? nil : defaultFileURL)
+        let bundledApp = ["dev.vaze.CleanMyMic", "io.github.alfredog0.CleanMyMicLocal"]
+            .contains(Bundle.main.bundleIdentifier ?? "")
+        return AppLog(fileURL: bundledApp && !inTests ? defaultFileURL : nil)
     }()
 
     private let osLogger = Logger(subsystem: "dev.vaze.CleanMyMic", category: "runtime")
@@ -40,9 +44,9 @@ nonisolated final class AppLog: @unchecked Sendable {
 
     private func write(level: String, category: String, message: String) {
         switch level {
-        case "ERROR": osLogger.error("[\(category, privacy: .public)] \(message, privacy: .public)")
-        case "WARN": osLogger.warning("[\(category, privacy: .public)] \(message, privacy: .public)")
-        default: osLogger.info("[\(category, privacy: .public)] \(message, privacy: .public)")
+        case "ERROR": osLogger.error("[\(category, privacy: .public)] \(message, privacy: .private)")
+        case "WARN": osLogger.warning("[\(category, privacy: .public)] \(message, privacy: .private)")
+        default: osLogger.info("[\(category, privacy: .public)] \(message, privacy: .private)")
         }
         guard let fileURL else { return }
         let now = Date()
@@ -66,9 +70,10 @@ nonisolated final class AppLog: @unchecked Sendable {
         }
         guard let data = line.data(using: .utf8) else { return }
         if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: data)
+            fm.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
             return
         }
+        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return }
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
@@ -89,5 +94,5 @@ nonisolated func transportTag(_ transport: UInt32?) -> String {
 
 nonisolated func deviceSummary(_ device: AudioDevice?) -> String {
     guard let device else { return "none" }
-    return "\(device.id)(\(device.name), \(transportTag(device.transport)))"
+    return "\(device.id)(\(transportTag(device.transport)))"
 }

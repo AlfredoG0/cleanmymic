@@ -32,7 +32,8 @@ nonisolated struct AudioDevice: Identifiable, Hashable, Sendable {
     }
 
     var isMicrophoneSource: Bool {
-        inputs && !isVirtual && uid != micUID && uid != cableUID && !name.localizedCaseInsensitiveContains("BlackHole")
+        inputs && !uid.isEmpty && !isVirtual && uid != micUID && uid != cableUID && !name.localizedCaseInsensitiveContains("BlackHole")
+            && transport != kAudioDeviceTransportTypeAggregate
             && !uid.hasPrefix("CADefaultDeviceAggregate")  // Core Audio's private helper for our own audio engine
     }
 }
@@ -72,10 +73,9 @@ nonisolated func macLidClosed() -> Bool {
 nonisolated func physicalSource(in devices: [AudioDevice], preferred: String, current: AudioDeviceID?,
                                 candidates: [String?], avoidBluetooth: Bool, lidClosed: Bool) -> AudioDeviceID? {
     let mics = devices.filter { $0.isMicrophoneSource && !(lidClosed && $0.isBuiltIn) }
+    // Never start capturing the room when an explicitly selected headset disappears.
+    if !preferred.isEmpty { return mics.first { $0.uid == preferred }?.id }
     if let current, mics.contains(where: { $0.id == current }) { return current }
-    // An explicit selection is not permission to use a different mic when the lid closes.
-    if lidClosed && devices.contains(where: { $0.uid == preferred && $0.isBuiltIn }) { return nil }
-    if let chosen = mics.first(where: { $0.uid == preferred }) { return chosen.id }
     if avoidBluetooth, let local = nonBluetoothMicrophoneSource(candidates, in: mics) { return local }
     return microphoneSource(candidates, in: mics)
 }
@@ -94,60 +94,12 @@ nonisolated func deviceIsRunning(_ device: AudioDeviceID) throws -> Bool {
     return running != 0
 }
 
-/// True when this app is the only one recording from a device. Our own engine has ended up reading the virtual mic
-/// (it fell back to the system's default input), and counting that kept the app "in use" on its own silence.
-/// `readers`: each process that is recording, with the UIDs it records from.
-nonisolated func onlySelfRecords(from uid: String, readers: [(pid: pid_t, uids: [String])], me: pid_t) -> Bool {
-    guard readers.contains(where: { $0.pid == me && $0.uids.contains(uid) }) else { return false }
-    // Another app can reach a mic through Core Audio's private aggregate, so one of those counts as a possible reader.
-    return !readers.contains { $0.pid != me && $0.uids.contains { $0 == uid || $0.hasPrefix("CADefaultDeviceAggregate") } }
-}
-
-/// Whether another app is recording from a device. Falls back to "running somewhere" if readers cannot be listed.
+/// The direct device callbacks never read our public mic. The driver exposes a
+/// separate hidden output, so its running state is sufficient, even for apps
+/// recording through a private aggregate. No per-process inventory is needed.
 nonisolated func otherAppIsRecording(from device: AudioDeviceID) throws -> Bool {
-    guard try deviceIsRunning(device) else { return false }
-    let readers = inputProcessReaders()
-    return !onlySelfRecords(from: string(device, kAudioDevicePropertyDeviceUID),
-                            readers: readers.map { ($0.pid, $0.uids) }, me: getpid())
-}
-
-/// Bundle IDs (or PIDs) of other processes currently recording from a device, for diagnostic logging.
-nonisolated func otherAppReaders(from device: AudioDeviceID) -> [String] {
-    let uid = string(device, kAudioDevicePropertyDeviceUID)
-    let me = getpid()
-    return inputProcessReaders().compactMap { r in
-        guard r.pid != me,
-              r.uids.contains(where: { $0 == uid || $0.hasPrefix("CADefaultDeviceAggregate") }) else { return nil }
-        return r.bundleID.isEmpty ? "pid:\(r.pid)" : "\(r.bundleID)(\(r.pid))"
-    }
-}
-
-private nonisolated func inputProcessReaders() -> [(pid: pid_t, bundleID: String, uids: [String])] {
-    let system = AudioObjectID(kAudioObjectSystemObject)
-    var readers: [(pid: pid_t, bundleID: String, uids: [String])] = []
-    for process in objects(system, kAudioHardwarePropertyProcessObjectList) {
-        var addr = address(kAudioProcessPropertyIsRunningInput)
-        var recording = UInt32(0), pid = pid_t(0)
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(process, &addr, 0, nil, &size, &recording) == noErr, recording != 0 else { continue }
-        addr = address(kAudioProcessPropertyPID)
-        size = UInt32(MemoryLayout<pid_t>.size)
-        guard AudioObjectGetPropertyData(process, &addr, 0, nil, &size, &pid) == noErr else { continue }
-        let bundleID = string(process, kAudioProcessPropertyBundleID)
-        let inputs = objects(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput)
-        readers.append((pid, bundleID, inputs.map { string($0, kAudioDevicePropertyDeviceUID) }))
-    }
-    return readers
-}
-
-private nonisolated func objects(_ owner: AudioObjectID, _ selector: AudioObjectPropertySelector,
-                                 _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
-    var addr = address(selector, scope)
-    var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(owner, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
-    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-    guard AudioObjectGetPropertyData(owner, &addr, 0, nil, &size, &ids) == noErr else { return [] }
-    return ids
+    guard deviceUID(device) == micUID else { throw StreamFailure.route }
+    return try deviceIsRunning(device)
 }
 
 nonisolated func audioDevices() -> [AudioDevice] {
@@ -155,10 +107,13 @@ nonisolated func audioDevices() -> [AudioDevice] {
     var addr = address(kAudioHardwarePropertyDevices)
     let system = AudioObjectID(kAudioObjectSystemObject)
     guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr else { return [] }
+    guard size > 0, size.isMultiple(of: UInt32(MemoryLayout<AudioDeviceID>.size)) else { return [] }
     var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
     guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+    ids = Array(ids.prefix(Int(size) / MemoryLayout<AudioDeviceID>.size)).filter { $0 != 0 }
     let cable = hiddenDevice(uid: cableUID)  // hidden devices aren't listed
-    return (ids + (cable.map { [$0] } ?? [])).map {
+    if let cable, !ids.contains(cable) { ids.append(cable) }
+    return ids.map {
         let deviceTransport = transport($0)
         return AudioDevice(id: $0, uid: string($0, kAudioDevicePropertyDeviceUID),
                            name: $0 == cable ? "CleanMyMic (for calls)" : string($0, kAudioObjectPropertyName),
@@ -183,14 +138,6 @@ private nonisolated func hiddenDevice(uid: String) -> AudioDeviceID? {
 
 nonisolated func isBuiltIn(_ id: AudioDeviceID) -> Bool { transport(id) == kAudioDeviceTransportTypeBuiltIn }
 
-/// How long to wait between opening a mic and starting the output. A Bluetooth headset switches to its call
-/// profile once its mic opens, which stops an engine already playing to it; no other mic changes anything.
-nonisolated func outputDelay(micTransport: UInt32?) -> TimeInterval {
-    micTransport == kAudioDeviceTransportTypeBluetooth || micTransport == kAudioDeviceTransportTypeBluetoothLE ? 0.3 : 0
-}
-
-nonisolated func outputDelay(afterOpening mic: AudioDeviceID) -> TimeInterval { outputDelay(micTransport: transport(mic)) }
-
 private nonisolated func transport(_ id: AudioDeviceID) -> UInt32? {
     var addr = address(kAudioDevicePropertyTransportType)
     var transport = UInt32(0)
@@ -198,20 +145,37 @@ private nonisolated func transport(_ id: AudioDeviceID) -> UInt32? {
     return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &transport) == noErr ? transport : nil
 }
 
-/// The Mac's own speakers: a headphone test through them feeds the voice back into the mic.
-// ponytail: only built-in speakers are detected; external speakers look like headphones to Core Audio.
-nonisolated func isBuiltInSpeaker(_ id: AudioDeviceID) -> Bool {
-    var addr = address(kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput)
-    var source = UInt32(0)
-    var size = UInt32(MemoryLayout<UInt32>.size)
-    let ok = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &source) == noErr
-    return isBuiltIn(id) && ok && source == 0x6973_706B  // 'ispk', internal speaker
+/// Never infer headphones from a display name or from "not built in".
+/// Terminals are hardware stream properties. Reject unclear or mixed routes.
+nonisolated func confirmedHeadphoneTerminals(_ terminals: [UInt32]) -> Bool {
+    !terminals.isEmpty && terminals.allSatisfy {
+        $0 == kAudioStreamTerminalTypeHeadphones || $0 == 0x0302 || $0 == 0x0402
+    }
+}
+
+nonisolated func confirmedHeadphoneOutput(_ device: AudioDeviceID) -> Bool {
+    var query = address(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeOutput)
+    var size = UInt32(0)
+    guard AudioObjectGetPropertyDataSize(device, &query, 0, nil, &size) == noErr,
+          size > 0, size <= 128 * 4, size.isMultiple(of: 4) else { return false }
+    var streams = [AudioStreamID](repeating: 0, count: Int(size) / 4)
+    guard AudioObjectGetPropertyData(device, &query, 0, nil, &size, &streams) == noErr,
+          size == streams.count * 4 else { return false }
+    let terminals = streams.map { stream -> UInt32 in
+        var property = address(kAudioStreamPropertyTerminalType)
+        var terminal: UInt32 = 0
+        var bytes: UInt32 = 4
+        guard AudioObjectGetPropertyData(stream, &property, 0, nil, &bytes, &terminal) == noErr,
+              bytes == 4 else { return 0 }
+        return terminal
+    }
+    return confirmedHeadphoneTerminals(terminals)
 }
 
 /// Why "Mic check" can't start now, or nil.
 nonisolated func headphoneTestBlocker(output: AudioDevice?, isSpeaker: Bool, inCall: Bool) -> String? {
     if inCall { return "Unavailable while an app uses CleanMyMic" }
-    guard let output, output.outputs, output.uid != cableUID else { return "No headphones found" }
+    guard let output, output.outputs, output.uid != cableUID, output.uid != micUID, !output.isVirtual, output.transport != kAudioDeviceTransportTypeAggregate else { return "No headphones found" }
     return isSpeaker ? "Connect headphones: speakers would echo" : nil
 }
 
@@ -239,22 +203,6 @@ nonisolated func setDefaultInput(_ id: AudioDeviceID) throws {
     guard result == noErr else { throw AudioError.defaultInput }
 }
 
-/// Points an AVAudioEngine input or output node (an AUHAL unit) at a device; before the engine starts.
-nonisolated func setDevice(_ unit: AudioUnit, _ id: AudioDeviceID) throws {
-    var id = id
-    let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id,
-                                      UInt32(MemoryLayout<AudioDeviceID>.size))
-    guard status == noErr else { throw AudioError.device(status) }
-}
-
-/// The device an engine's I/O unit is on now.
-nonisolated func currentDevice(_ unit: AudioUnit) -> AudioDeviceID? {
-    var id = AudioDeviceID(0)
-    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-    let status = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, &size)
-    return status == noErr && id != 0 ? id : nil
-}
-
 /// The audio path has hung: starting for too long, or running with no health check getting through.
 /// Seen live with AirPods changing mode: a recovery blocked inside AVAudioEngine and every restart queued behind it.
 nonisolated func audioIsStuck(startingSince: Date?, running: Bool, lastHealthy: Date, now: Date, limit: TimeInterval = 15) -> Bool {
@@ -280,6 +228,10 @@ nonisolated func address(_ selector: AudioObjectPropertySelector,
     AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
 }
 
+nonisolated func deviceUID(_ id: AudioDeviceID) -> String {
+    string(id, kAudioDevicePropertyDeviceUID)
+}
+
 private nonisolated func string(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
     var addr = address(selector)
     var value: Unmanaged<CFString>?
@@ -295,7 +247,11 @@ private nonisolated func channels(_ id: AudioDeviceID, _ scope: AudioObjectPrope
     let list = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
     defer { list.deallocate() }
     guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, list) == noErr else { return 0 }
-    return UnsafeMutableAudioBufferListPointer(list.assumingMemoryBound(to: AudioBufferList.self)).reduce(0) {
+    guard size >= MemoryLayout<AudioBufferList>.size else { return 0 }
+    let buffers = list.assumingMemoryBound(to: AudioBufferList.self)
+    let extra = (Int(size) - MemoryLayout<AudioBufferList>.size) / MemoryLayout<AudioBuffer>.stride
+    guard buffers.pointee.mNumberBuffers <= 1 + extra else { return 0 }
+    return UnsafeMutableAudioBufferListPointer(buffers).reduce(0) {
         $0 + Int($1.mNumberChannels)
     }
 }

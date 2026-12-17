@@ -46,7 +46,13 @@ private nonisolated final class Extractor {
         let n = samples.count / 3
         var reduced = [Float](repeating: 0, count: n)
         vDSP_desamp(pad + samples + pad, 3, filter, &reduced, vDSP_Length(n), 61)
-        guard let stream = SherpaOnnxSpeakerEmbeddingExtractorCreateStream(model) else { return nil }
+        return encodeAt16k(reduced)
+    }
+
+    func encodeAt16k(_ reduced: [Float]) -> [Float]? {
+        let n = reduced.count
+        guard n > 0, n <= 16000 * 10, reduced.allSatisfy(\.isFinite),
+              let stream = SherpaOnnxSpeakerEmbeddingExtractorCreateStream(model) else { return nil }
         defer { SherpaOnnxDestroyOnlineStream(stream) }
         SherpaOnnxOnlineStreamAcceptWaveform(stream, 16000, reduced, Int32(n))
         SherpaOnnxOnlineStreamInputFinished(stream)
@@ -61,6 +67,7 @@ private nonisolated final class Extractor {
     // SwiftPM source checks and the standalone base-model tool need no binary dependencies.
     init?(path: String, filter: [Float]) { return nil }
     func encode(_ samples: [Float]) -> [Float]? { nil }
+    func encodeAt16k(_ reduced: [Float]) -> [Float]? { nil }
 #endif
 }
 
@@ -181,13 +188,18 @@ nonisolated final class RecoveryResources: Sendable {
 
     init?(directory: URL) {
         let url = directory.appendingPathComponent("CAM++.onnx")
-        guard let weights = RecoveryWeights(directory.appendingPathComponent("QuietWords.bin")),
+        guard let properties = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+              properties.fileSize == 29_596_979, properties.isRegularFile == true, properties.isSymbolicLink == false,
+              let weights = RecoveryWeights(directory.appendingPathComponent("QuietWords.bin")),
               verifiedData(url, sha256: "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5") != nil,
               let encoder = Extractor(path: url.path, filter: weights.filter) else { return nil }
         self.weights = weights
         self.encoder = Mutex(encoder)
     }
 
+    func encodeVoice(_ samples: [Float]) -> [Float]? {
+        encoder.withLock { $0.encodeAt16k(samples) }
+    }
 }
 
 nonisolated final class Matcher: Sendable {

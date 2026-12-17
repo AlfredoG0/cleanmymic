@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import CleanMyMic
@@ -335,4 +336,19 @@ import Testing
     #expect(files.contains { $0.hasSuffix("_raw.wav") })
     #expect(files.contains { $0.hasSuffix("_clean.wav") })
     #expect(files.contains { $0.hasSuffix(".json") })
+    for (suffix, expectedFrame, delay) in [("_raw.wav", rawFrame, 3), ("_clean.wav", cleanFrame, 0)] {
+        let name = try #require(files.first { $0.hasSuffix(suffix) })
+        let wav = try AVAudioFile(forReading: dir.appendingPathComponent(name))
+        #expect(wav.length == 25 * 480)
+        #expect(wav.processingFormat.sampleRate == 48000)
+        #expect(wav.processingFormat.channelCount == 1)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: wav.processingFormat, frameCapacity: 25 * 480))
+        try wav.read(into: buffer)
+        let data = try #require(buffer.floatChannelData?[0])
+        let samples = UnsafeBufferPointer(start: data, count: Int(buffer.frameLength))
+        #expect(samples.prefix(delay * 480).allSatisfy { $0 == 0 })
+        for frame in delay..<25 {
+            #expect(samples.dropFirst(frame * 480).prefix(480).elementsEqual(expectedFrame))
+        }
+    }
 }

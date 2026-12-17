@@ -1,5 +1,33 @@
 import CoreML
 
+/// A comparison spans the 80 hops ending at `end` (exclusive). Sample the matcher
+/// exactly once, five 10 ms hops after submission. Publish only on the following
+/// controller tick so the policy never mixes new scores with an old decision.
+nonisolated struct ComparisonDeadline {
+    private static let missing = [Float](repeating: 0, count: 14)
+    private static let delay = 5
+    private var pending = Self.missing
+    private(set) var scores = Self.missing
+
+    static func isWindowEnd(_ end: Int) -> Bool {
+        end >= 80 && (end - 80).isMultiple(of: 15)
+    }
+
+    mutating func advance(frame: Int, result: (Int) -> [Float]?) {
+        let end = frame + 1 - Self.delay
+        if Self.isWindowEnd(end) {
+            if let match = result(end), match.count == Self.missing.count, match.allSatisfy(\.isFinite) {
+                pending = match
+            } else {
+                pending = Self.missing
+            }
+        } else if Self.isWindowEnd(end - 1) {
+            scores = pending
+            pending = Self.missing
+        }
+    }
+}
+
 /// One continuous stretch of cleaned speech. The comparison sees at most the
 /// last 800 ms of input. It never delays the outgoing audio for a result.
 nonisolated final class QuietWords {
@@ -13,8 +41,7 @@ nonisolated final class QuietWords {
     private var mic = OverlapAdd(), base = OverlapAdd(), relaxed = OverlapAdd()
     private var window = [AudioSlice]()
     private var bands = [Float](), decision = [Float]()
-    private var scores = [Float](repeating: 0, count: 14)
-    private var expected = -1, received = -1
+    private var comparison = ComparisonDeadline()
 
     static func supports(_ engine: Enhancer) -> Bool {
         let s = engine.state
@@ -40,22 +67,12 @@ nonisolated final class QuietWords {
         window.append(AudioSlice(mic: mic.synth(f.mic, engine: engine),
                                  accepted: base.synth(f.accepted, engine: engine),
                                  relaxed: relaxed.synth(f.relaxed, engine: engine)))
-        if t >= 79 && (t - 79).isMultiple(of: 15) {
+        if ComparisonDeadline.isWindowEnd(t + 1) {
             matcher.submit(window, end: t + 1, resources: resources)
         }
+        comparison.advance(frame: t, result: matcher.result)
+        let scores = comparison.scores
         if let features = acoustic.update(f, edges: weights.edges, engine: engine, tick: t.isMultiple(of: 5)) {
-            // Every 50 ms, allow one tick for the independent comparison.
-            // A missing, late or superseded result cannot authorize a gain.
-            let end = t - 5
-            if end >= 80 && (end - 80).isMultiple(of: 15) { expected = end }
-            if expected != received {
-                if let result = matcher.result(end: expected) {
-                    scores = result
-                    received = expected
-                } else {
-                    scores = [Float](repeating: 0, count: 14)
-                }
-            }
             bands = controller.predict(features + scores.prefix(6))
             decision = verifier.predict(Array(features.prefix(119)) + bands + scores)
         }

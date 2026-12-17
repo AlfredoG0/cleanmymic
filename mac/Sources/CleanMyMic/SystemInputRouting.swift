@@ -13,6 +13,7 @@ final class SystemInputRouting {
     private var pending: (from: AudioDeviceID, to: AudioDeviceID)?
     private var confirmation: Task<Void, Never>?
     private(set) var lastNonBluetoothUID: String?
+    private(set) var known = false
     private(set) var enabled = false
     private(set) var error: String?
     var switching: Bool { pending != nil }
@@ -31,9 +32,14 @@ final class SystemInputRouting {
         refresh()
     }
 
-    func refresh() {
-        let all = availableDevices()
-        guard let id = currentInput(), let current = all.first(where: { $0.id == id }) else { return }
+    func refresh(snapshot: [AudioDevice]? = nil) {
+        let all = snapshot ?? availableDevices()
+        guard let id = currentInput(), let current = all.first(where: { $0.id == id && !$0.uid.isEmpty && $0.inputs }) else {
+            known = false
+            enabled = false
+            return
+        }
+        known = true
         enabled = current.uid == micUID
         if let pending {
             if id == pending.from && all.contains(where: { $0.id == pending.to }) { return }
@@ -41,14 +47,16 @@ final class SystemInputRouting {
             confirmation?.cancel()
         }
         if current.isMicrophoneSource && !current.isBluetooth { lastNonBluetoothUID = current.uid }
-        if !enabled, current.inputs { defaults.set(current.uid, forKey: "restoreInput") }
+        if !enabled, current.inputs, previousUID != current.uid {
+            defaults.set(current.uid, forKey: "restoreInput")
+        }
     }
 
     func setEnabled(_ value: Bool) {
         refresh()
-        guard !switching, value != enabled else { return }
+        guard known, !switching, value != enabled else { return }
         let all = availableDevices()
-        guard let id = currentInput(), let current = all.first(where: { $0.id == id }),
+        guard let id = currentInput(), let current = all.first(where: { $0.id == id && $0.inputs && !$0.uid.isEmpty }),
               (current.uid == micUID) != value else { return }
         let target: AudioDeviceID?
         if value {
@@ -59,6 +67,10 @@ final class SystemInputRouting {
         }
         guard let target else {
             error = "The requested microphone isn’t available."
+            return
+        }
+        guard currentInput() == id else {
+            refresh()
             return
         }
         do {
@@ -84,7 +96,8 @@ final class SystemInputRouting {
 
     /// Quit and unrecoverable failure stop the producer. Never leave the Mac
     /// listening to a dead cable or override a subsequent manual selection.
-    func release() {
+    func release(anotherProducer: Bool = false) {
+        guard !anotherProducer else { return }
         refresh()
         if let pending {
             if !enabled && currentInput() == pending.from { try? selectInput(pending.from) }

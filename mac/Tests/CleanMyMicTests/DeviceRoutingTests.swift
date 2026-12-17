@@ -49,14 +49,17 @@ import Testing
     #expect(microphoneSource([micUID], in: [virtual]) == nil)
 }
 
-@Test func theAppsOwnRecordingDoesNotCountAsSomeoneUsingTheMic() {
-    func alone(_ readers: [(pid: pid_t, uids: [String])]) -> Bool { onlySelfRecords(from: micUID, readers: readers, me: 7) }
-    #expect(alone([(7, [micUID])]))
-    #expect(!alone([(7, [micUID]), (8, [micUID])]))  // Sound settings showing the level, say
-    #expect(!alone([(7, [micUID]), (8, ["CADefaultDeviceAggregate-812-0"])]))  // may wrap the mic: assume it does
-    #expect(!alone([(8, [micUID])]))
-    #expect(!alone([(7, ["airpods"]), (8, ["usb"])]))  // the normal case: we read the physical mic
-    #expect(alone([(7, [micUID]), (8, ["usb"])]))
+@Test func explicitSourcesRejectRecycledIDsAndVirtualMicrophones() {
+    let headset = AudioDevice(id: 107, uid: "headset", name: "BT", inputs: true, outputs: false)
+    let recycled = AudioDevice(id: 107, uid: "different", name: "USB", inputs: true, outputs: false)
+    let aggregate = AudioDevice(id: 231, uid: "aggregate", name: "Mix", inputs: true, outputs: true,
+                                transport: kAudioDeviceTransportTypeAggregate)
+    let unknown = AudioDevice(id: 6, uid: "", name: "Unresolved", inputs: true, outputs: false)
+    #expect(!aggregate.isMicrophoneSource && !unknown.isMicrophoneSource)
+    #expect(physicalSource(in: [recycled, aggregate], preferred: headset.uid, current: headset.id,
+                           candidates: [recycled.uid], avoidBluetooth: false, lidClosed: false) == nil)
+    #expect(physicalSource(in: [headset, aggregate], preferred: headset.uid, current: aggregate.id,
+                           candidates: [], avoidBluetooth: false, lidClosed: false) == headset.id)
 }
 
 @Test func aHungAudioPathIsNoticedWhetherStartingOrRunning() {
@@ -111,6 +114,17 @@ import Testing
         router.release()
         #expect(writes.isEmpty)
         #expect(router.lastNonBluetoothUID == usb.uid)
+    }
+
+    @Test func quittingABlockedInstanceNeverChangesTheOtherProducersRoute() {
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var writes: [AudioDeviceID] = []
+        let router = SystemInputRouting(defaults: prefs, devices: { devices },
+                                        current: { mic.id }, select: { writes.append($0) })
+        router.release(anotherProducer: true)
+        #expect(writes.isEmpty)
+        #expect(router.enabled)
     }
 
     @Test func delayedSelectionIsOneShotAndAnOverrideWins() {
@@ -173,9 +187,9 @@ import Testing
         }
         #expect(source(devices, nil) == usb.id)
         #expect(source(devices, nil, headset.uid) == headset.id)
-        #expect(source(devices, usb.id, headset.uid) == usb.id)
+        #expect(source(devices, usb.id, headset.uid) == headset.id)
         #expect(source(devices, headset.id) == headset.id)
-        #expect(source([mic, cable, usb], headset.id, headset.uid) == usb.id)
+        #expect(source([mic, cable, usb], headset.id, headset.uid) == nil)
         #expect(source([mic, cable, headset], usb.id) == headset.id)
         #expect(source([mic, cable], mic.id) == nil)
     }
@@ -198,13 +212,15 @@ import Testing
     }
 }
 
-@Test func onlyABluetoothMicDelaysTheOutput() {
-    // The wait is for a headset changing to its call profile; on any other mic it was 300 ms of silence per open.
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeBluetooth) == 0.3)
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeBluetoothLE) == 0.3)
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeBuiltIn) == 0)
-    #expect(outputDelay(micTransport: kAudioDeviceTransportTypeUSB) == 0)
-    #expect(outputDelay(micTransport: nil) == 0)
+@Test func bluetoothAndBuiltinHaveTheSameDirectStreamContract() throws {
+    for rate in [16000.0, 24000.0, 44100.0, 48000.0] {
+        let format = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 4,
+            mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+        let stream = try StreamFormat(format)
+        #expect(stream.rate == rate)
+        #expect(stream.channels == 1)
+    }
 }
 
 @Test func nonBluetoothFallbackPrefersWiredOverBuiltInOverContinuity() {
@@ -250,4 +266,13 @@ import Testing
     #expect(transportTag(kAudioDeviceTransportTypeUSB) == "usb")
     #expect(transportTag(kAudioDeviceTransportTypeBuiltIn) == "bltn")
     #expect(transportTag(nil) == "none")
+}
+
+@Test func headphonePreviewRequiresPositiveEvidenceForEveryStream() {
+    #expect(confirmedHeadphoneTerminals([kAudioStreamTerminalTypeHeadphones]))
+    #expect(confirmedHeadphoneTerminals([0x0302]))
+    #expect(!confirmedHeadphoneTerminals([0x0301]))
+    #expect(!confirmedHeadphoneTerminals([kAudioStreamTerminalTypeHeadphones, kAudioStreamTerminalTypeSpeaker]))
+    #expect(!confirmedHeadphoneTerminals([0]))
+    #expect(!confirmedHeadphoneTerminals([]))
 }

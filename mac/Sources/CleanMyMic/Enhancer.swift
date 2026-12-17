@@ -25,8 +25,88 @@ nonisolated final class Enhancer {
         ready.withLock { $0 = Loaded(url: url, model: model) }
     }
 
+    enum FrameError: LocalizedError, Equatable {
+        case wrongSampleCount, metadata(String), feature(String), transform
+
+        var errorDescription: String? {
+            switch self {
+            case .wrongSampleCount: "Expected a \(hop)-sample audio frame"
+            case .metadata(let key): "Invalid audio model metadata: \(key)"
+            case .feature(let name): "Missing or incompatible audio model feature: \(name)"
+            case .transform: "Unable to create audio transforms"
+            }
+        }
+    }
+
+    /// The exported models have one fixed spectrum plus recurrent input/output pairs.
+    struct Layout {
+        static let spectrumShape: [NSNumber] = [1, 1, NSNumber(value: 2 * bins)]
+        let feedback: [(input: String, output: String, shape: [NSNumber])]
+        let compression: Float
+        let look: Int
+
+        init(inputs: [String: [NSNumber]], outputs: [String: [NSNumber]], metadata: [String: String]) throws {
+            guard inputs["x"] == Self.spectrumShape else { throw FrameError.feature("x") }
+            guard outputs["y"] == Self.spectrumShape else { throw FrameError.feature("y") }
+            guard let exponent = Float(metadata["compress"] ?? "0.3"), exponent > 0, exponent <= 1,
+                  (1 / exponent).isFinite else { throw FrameError.metadata("compress") }
+            // Bound the dry delay and preamp history before allocating either. One second is already
+            // well beyond the two-hop lookahead of the bundled models.
+            guard let frames = Int(metadata["look"] ?? "0"), (0...100).contains(frames) else {
+                throw FrameError.metadata("look")
+            }
+            compression = exponent
+            look = frames
+            var pairs = [(String, String, [NSNumber])]()
+            // Bound even malformed shape products before allocating the Float32 state (64 MiB total).
+            var remaining = 64 * 1024 * 1024 / MemoryLayout<Float>.stride
+            for (name, shape) in inputs where name != "x" {
+                let output = "\(name)_out"
+                guard !shape.isEmpty else { throw FrameError.feature(name) }
+                var count = 1
+                for dimension in shape {
+                    let width = dimension.intValue
+                    guard width > 0, width <= remaining / count else { throw FrameError.feature(name) }
+                    count *= width
+                }
+                remaining -= count
+                guard outputs[output] == shape else { throw FrameError.feature(output) }
+                pairs.append((name, output, shape))
+            }
+            feedback = pairs
+        }
+
+        static func shapes(_ features: [String: MLFeatureDescription]) throws -> [String: [NSNumber]] {
+            var result = [String: [NSNumber]]()
+            for (name, feature) in features {
+                guard let array = feature.multiArrayConstraint,
+                      [.float16, .float32, .double].contains(array.dataType) else { throw FrameError.feature(name) }
+                result[name] = array.shape
+            }
+            return result
+        }
+
+        /// Verify the actual prediction too, including flexible outputs. Only publish a complete state.
+        func read(_ prediction: MLFeatureProvider) throws -> (estimate: [Float], state: [String: MLMultiArray]) {
+            guard let y = prediction.featureValue(for: "y")?.multiArrayValue,
+                  y.shape == Self.spectrumShape else { throw FrameError.feature("y") }
+            let estimate = MLShapedArray<Float>(converting: y).scalars
+            guard estimate.count == 2 * bins, estimate.allSatisfy(\.isFinite) else { throw FrameError.feature("y") }
+            var next = [String: MLMultiArray](minimumCapacity: feedback.count)
+            for pair in feedback {
+                guard let value = prediction.featureValue(for: pair.output)?.multiArrayValue,
+                      value.shape == pair.shape else { throw FrameError.feature(pair.output) }
+                next[pair.input] = value
+            }
+            return (estimate, next)
+        }
+    }
+
     let model: MLModel
-    var state: [String: MLMultiArray] = [:]  // every input but x (GRU h, deep-filter buf), fed back from "<name>_out"
+    private(set) var state: [String: MLMultiArray] = [:]
+    private let initialState: [String: MLMultiArray]
+    private let layout: Layout
+    private let spectrum: MLMultiArray
     let window: [Float], c: Float  // c: the model's spectrum exponent (1: plain spectrum)
     let look: Int  // frames the model looks ahead: its output lags by 1 + look hops
     var mix: Float = 1  // strength: 1 = the model's output, 0 = the raw input, time-aligned with it
@@ -35,9 +115,19 @@ nonisolated final class Enhancer {
     private var recovery: QuietWords?
     private var resumeHops = 0
     private var wasBypassed = false
-    var buf = [Float](repeating: 0, count: win), tail = [Float](repeating: 0, count: hop), dry: [Float]
-    let fwd = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(win), .FORWARD)!
-    let inv = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(win), .INVERSE)!
+    private var previous = [Float](repeating: 0, count: hop)
+    private var tail = [Float](repeating: 0, count: hop)
+    private var dry: Delay<[Float]>
+    private let fwd: vDSP_DFT_Setup
+    private let inv: vDSP_DFT_Setup
+
+    private static func zeroed(_ shape: [NSNumber]) throws -> MLMultiArray {
+        let array = try MLMultiArray(shape: shape, dataType: .float32)
+        array.withUnsafeMutableBytes { bytes, _ in
+            _ = bytes.initializeMemory(as: Float.self, repeating: 0)
+        }
+        return array
+    }
 
     /// A compiled .mlmodelc (the app bundles these) or an .mlpackage (compiled here).
     init(_ url: URL) throws {
@@ -48,23 +138,41 @@ nonisolated final class Enhancer {
         }
         model = try waiting?.model
             ?? MLModel(contentsOf: url.pathExtension == "mlmodelc" ? url : try MLModel.compileModel(at: url))
-        for (name, desc) in model.modelDescription.inputDescriptionsByName where name != "x" {
-            let a = try MLMultiArray(shape: desc.multiArrayConstraint!.shape, dataType: .float32)
-            for i in 0..<a.count { a[i] = 0 }
-            state[name] = a
-        }
         let meta = model.modelDescription.metadata[.creatorDefinedKey] as? [String: String] ?? [:]
-        c = Float(meta["compress"] ?? "0.3") ?? 0.3
-        look = Int(meta["look"] ?? "0") ?? 0
+        let schema = try Layout(inputs: Layout.shapes(model.modelDescription.inputDescriptionsByName),
+                                outputs: Layout.shapes(model.modelDescription.outputDescriptionsByName), metadata: meta)
+        layout = schema
+        for pair in schema.feedback {
+            state[pair.input] = try Self.zeroed(pair.shape)
+        }
+        initialState = state
+        c = schema.compression
+        look = schema.look
         preamp = InputPreamp(enabled: false, look: look)
-        dry = [Float](repeating: 0, count: hop * (1 + look))
+        dry = Delay(1 + look, [Float](repeating: 0, count: hop))
         window = meta["window"] == "vorbis"  // libDF's: sin(pi/2 sin^2(pi (n + 0.5) / N))
             ? (0..<win).map { Float(sin(0.5 * Double.pi * pow(sin(Double.pi * (Double($0) + 0.5) / Double(win)), 2))) }
             : (0..<win).map { sqrt(0.5 - 0.5 * cos(2 * Float.pi * Float($0) / Float(win))) }
-        // the first prediction prepares the model for the Neural Engine (seconds): pay that here, not on live audio
-        let zero = try MLMultiArray(shape: [1, 1, NSNumber(value: 2 * bins)], dataType: .float32)
-        for i in 0..<zero.count { zero[i] = 0 }
-        _ = try autoreleasepool { try model.prediction(from: MLDictionaryFeatureProvider(dictionary: state.merging(["x": zero]) { $1 })) }
+        spectrum = try Self.zeroed(Layout.spectrumShape)
+        if waiting == nil {  // a preloaded model already passed its warmup prediction
+            let warmup = try MLDictionaryFeatureProvider(dictionary: state.merging(["x": spectrum]) { $1 })
+            let loaded = model
+            try autoreleasepool { _ = try schema.read(loaded.prediction(from: warmup)) }
+        }
+        guard let forward = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(win), .FORWARD) else {
+            throw FrameError.transform
+        }
+        guard let inverse = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(win), .INVERSE) else {
+            vDSP_DFT_DestroySetup(forward)
+            throw FrameError.transform
+        }
+        fwd = forward
+        inv = inverse
+    }
+
+    deinit {
+        vDSP_DFT_DestroySetup(fwd)
+        vDSP_DFT_DestroySetup(inv)
     }
 
     /// Standard (numpy-scaled) real DFT of 960 samples -> 481 bins. vDSP's zrop output is 2x and packs Nyquist in im[0].
@@ -98,20 +206,27 @@ nonisolated final class Enhancer {
         }
     }
 
+    /// Invalid samples poison the whole spectrum and the model's recurrent state.
+    /// The sum of a full window must also fit a half-precision spectrum.
+    static func checkedFrame(_ input: [Float]) throws -> [Float] {
+        guard input.count == hop else { throw FrameError.wrongSampleCount }
+        let bound = Float(Float16.greatestFiniteMagnitude) / Float(win)
+        if input.allSatisfy({ abs($0) <= bound }) { return input }
+        return input.map { abs($0) <= bound ? $0 : 0 }
+    }
+
     /// 480 samples in, 480 out.
     func process(_ input: [Float]) throws -> [Float] {
-        dry.append(contentsOf: input)  // unscaled raw input delayed by (1 + look) hops to match the model's output
-        let raw = Array(dry.prefix(hop))
-        dry.removeFirst(hop)
+        let input = try Self.checkedFrame(input)
+        let raw = dry.push(input)  // unscaled raw input delayed by (1 + look) hops to match the model's output
         if mix == 0 {
             recovery = nil
-            buf.removeFirst(hop)
-            buf.append(contentsOf: input)
+            previous = input
             wasBypassed = true
             return raw
         }
         if wasBypassed {  // don't replay stale overlap or recurrent state when cleanup resumes
-            for a in state.values { for i in 0..<a.count { a[i] = 0 } }
+            state = initialState  // predictions replace arrays, never mutate the zero inputs
             tail = [Float](repeating: 0, count: hop)
             preamp.reset()
             polish.reset()
@@ -120,33 +235,49 @@ nonisolated final class Enhancer {
             wasBypassed = false
         }
         let (scaledInput, outGain) = preamp.scaleInput(input)
-        buf.removeFirst(hop)
-        buf.append(contentsOf: scaledInput)
-        let (re, im) = rfft(zip(buf, window).map(*))
-        let x = try MLMultiArray(shape: [1, 1, NSNumber(value: 2 * bins)], dataType: .float32)
-        let xp = x.dataPointer.assumingMemoryBound(to: Float.self)
-        for k in 0..<bins {
-            let m = pow(hypot(re[k], im[k]) + 1e-8, c - 1)
-            xp[k] = re[k] * m
-            xp[bins + k] = im[k] * m
+        var analysis = [Float](repeating: 0, count: win)
+        for i in 0..<hop {
+            analysis[i] = previous[i] * window[i]
+            analysis[hop + i] = scaledInput[i] * window[hop + i]
+        }
+        previous = scaledInput
+        let (re, im) = rfft(analysis)
+        spectrum.withUnsafeMutableBufferPointer(ofType: Float.self) { values, _ in
+            if c == 1 {  // Studio uses a plain spectrum, so both magnitude powers are exactly 1
+                _ = values.update(fromContentsOf: re)
+                _ = values[bins...].update(fromContentsOf: im)
+            } else {
+                for k in 0..<bins {
+                    let m = pow(hypot(re[k], im[k]) + 1e-8, c - 1)
+                    values[k] = re[k] * m
+                    values[bins + k] = im[k] * m
+                }
+            }
         }
         // Core ML hands its outputs (IOSurface-backed) out autoreleased: drained per frame, or a stream with no run
         // loop draining for it (the app's worker thread, file mode) runs out of IOSurfaces after a few minutes
         let estimate = try autoreleasepool {
-            let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: state.merging(["x": x]) { $1 }))
-            for name in state.keys { state[name] = out.featureValue(for: "\(name)_out")!.multiArrayValue! }
-            return MLShapedArray<Float>(converting: out.featureValue(for: "y")!.multiArrayValue!).scalars
+            let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: state.merging(["x": spectrum]) { $1 }))
+            let result = try layout.read(out)
+            state = result.state
+            return result.estimate
         }
         let y = recovery?.process(re + im, estimate, engine: self) ?? estimate
-        var yr = [Float](repeating: 0, count: bins), yi = yr
-        for k in 0..<bins {
-            let m = pow(hypot(y[k], y[bins + k]) + 1e-8, 1 / c - 1)
-            yr[k] = y[k] * m
-            yi[k] = y[bins + k] * m
+        var yr = Array(y.prefix(bins)), yi = Array(y.suffix(bins))
+        if c != 1 {
+            for k in 0..<bins {
+                let m = pow(hypot(y[k], y[bins + k]) + 1e-8, 1 / c - 1)
+                yr[k] *= m
+                yi[k] *= m
+                guard yr[k].isFinite, yi[k].isFinite else { throw FrameError.feature("y") }
+            }
         }
-        let frame = zip(irfft(yr, yi), window).map(*)
-        defer { tail = Array(frame[hop...]) }
-        var wet = (0..<hop).map { tail[$0] + frame[$0] }
+        let frame = irfft(yr, yi)
+        var wet = [Float](repeating: 0, count: hop)
+        for i in 0..<hop {
+            wet[i] = tail[i] + frame[i] * window[i]
+            tail[i] = frame[hop + i] * window[hop + i]
+        }
         preamp.restoreOutput(&wet, outGain: outGain)
         polish.process(&wet)
         if resumeHops > 0 {
