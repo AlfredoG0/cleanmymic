@@ -23,6 +23,7 @@ nonisolated final class Pipeline: @unchecked Sendable {
     private let binding: StreamBinding
     private var transport: AudioTransport { binding.transport }
     private let preview: Bool
+    private let bufferMilliseconds: Int
     private var inputConverter: MonoRateConverter?
     private var outputConverter: MonoRateConverter?
     private let enhancer: Enhancer?
@@ -40,12 +41,15 @@ nonisolated final class Pipeline: @unchecked Sendable {
     private var frames = 0
     private var busy = 0.0
     private var workerStarted = false
+    private let workerCompletion = DispatchGroup()
     private var takeUnavailable = false
     var recordingUnavailable: Bool { lock.withLock { takeUnavailable } }
 
     var framesDone: Int { lock.withLock { frames } }
     var msPerFrame: Double { lock.withLock { frames > 0 ? busy / Double(frames) * 1000 : 0 } }
     var samplesDelivered: Int { transport.stats.delivered }
+    var inputRate: Double { capture.format.rate }
+    var outputRate: Double { playback.format.rate }
     var stats: TransportStats { transport.stats }
     var echoTapActive: Bool { lock.withLock { systemTap != nil } }
     var onIntendedDevices: Bool { deviceMismatch == nil }
@@ -56,6 +60,14 @@ nonisolated final class Pipeline: @unchecked Sendable {
             return StreamFailure.route.description
         }
         return nil
+    }
+
+    // The headset supplies 20 ms packets, while the virtual cable can request
+    // 512 frames (10.67 ms) at a time. Keep one additional packet available
+    // across scheduling jitter, including after the drift controller settles.
+    static func reserveMilliseconds(source: AudioDevice, preview: Bool, separating: Bool) -> Int {
+        if separating { return SpeakerStream.burstMilliseconds }
+        return source.isBluetooth && !preview ? 40 : 20
     }
 
     init(model: URL, input: AudioDeviceID, output: AudioDeviceID, mix: Float, studioPolish: Bool = false,
@@ -76,8 +88,9 @@ nonisolated final class Pipeline: @unchecked Sendable {
         self.preview = preview
         capture = try DeviceStream(device: input, uid: source.uid, input: true)
         playback = try DeviceStream(device: output, uid: destination.uid, input: false)
-        binding = StreamBinding(input: capture.format, output: playback.format,
-                                burstMilliseconds: speakerProfile == nil ? 20 : SpeakerStream.burstMilliseconds)
+        bufferMilliseconds = Self.reserveMilliseconds(source: source, preview: preview,
+                                                       separating: speakerProfile != nil)
+        binding = StreamBinding(input: capture.format, output: playback.format, burstMilliseconds: bufferMilliseconds)
         self.mix = mix
         self.studioPolish = studioPolish
         self.onError = onError
@@ -140,7 +153,7 @@ nonisolated final class Pipeline: @unchecked Sendable {
                 try configureConverters()
                 let reportFailure = onError
                 let invalidate: @Sendable () -> Void = {
-                    guard !bridge.transport.isStopped else { return }
+                    guard bridge.transport.interrupt() else { return }
                     bridge.close()
                     reportFailure(StreamFailure.route.description)
                 }
@@ -154,9 +167,13 @@ nonisolated final class Pipeline: @unchecked Sendable {
                     lock.withLock { systemTap = tap }
                 }
                 try Task.checkCancellation()
-                let worker = Thread { self.work() }
+                let worker = Thread {
+                    defer { self.workerCompletion.leave() }
+                    self.work()
+                }
                 worker.qualityOfService = .userInteractive
                 workerStarted = true
+                workerCompletion.enter()
                 worker.start()
                 let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
                 AppLog.shared.info("pipeline", "started direct in=\(capture.device) out=\(playback.device) rate=\(capture.format.rate) totalMs=\(ms)")
@@ -170,7 +187,8 @@ nonisolated final class Pipeline: @unchecked Sendable {
     // Immediate delivery cutoff must not wait for Core Audio queries, startup or shutdown.
     func silence() { binding.close() }
 
-    func stop() {
+    @discardableResult
+    func stop(waitForWorker: Bool = false) -> Bool {
         silence()
         lifecycle.withLock {
             guard !stopped else { return }
@@ -186,6 +204,13 @@ nonisolated final class Pipeline: @unchecked Sendable {
             let totals = stats
             AppLog.shared.info("pipeline", "stopped frames=\(framesDone) delivered=\(totals.delivered) inputDrops=\(totals.inputDrops) outputDrops=\(totals.outputDrops) startupPadding=\(totals.startupPadding) padding=\(totals.padding)")
         }
+        // Only on process teardown or in an explicit diagnostic. Ordinary
+        // stop/restart must not wait for a slow inference or a file write.
+        if waitForWorker && workerCompletion.wait(timeout: .now() + .milliseconds(600)) == .timedOut {
+            AppLog.shared.warn("pipeline", "Worker is still finishing after audio stopped")
+            return false
+        }
+        return true
     }
 
     func setMix(_ value: Float) { lock.withLock { mix = value } }
@@ -193,10 +218,16 @@ nonisolated final class Pipeline: @unchecked Sendable {
     func setRecovery(_ resources: RecoveryResources?) { lock.withLock { recovery = resources } }
 
     private func work() {
-        defer { recorder?.close() }
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Processing live microphone input")
+        defer {
+            ProcessInfo.processInfo.endActivity(activity)
+            recorder?.close()
+        }
         let transport = binding.transport
         var chunk = [Float](repeating: 0, count: Int(ceil(capture.format.rate / 100)))
-        let burstFrames = speakerStream == nil ? 2 : SpeakerStream.burstMilliseconds / 10
+        let burstFrames = bufferMilliseconds / 10
         var staging = SampleRing(capacity: hop * (2 * burstFrames + 2))
         var raw = [Float](repeating: 0, count: hop)
         var drift = DriftResampler(targetFill: hop * burstFrames)
@@ -259,8 +290,7 @@ nonisolated final class Pipeline: @unchecked Sendable {
             }
         } catch {
             // Never leak an unfiltered frame when prediction or conversion fails.
-            guard !transport.isStopped else { return }
-            transport.stop()
+            guard transport.interrupt() else { return }
             onError((error as? StreamFailure ?? .processing).description)
         }
     }

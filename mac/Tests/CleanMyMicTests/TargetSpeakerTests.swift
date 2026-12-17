@@ -108,14 +108,23 @@ func targetSpeakerMeasuresPacedAudioAndRetainsOnlyTheExplicitEnrollment() throws
     #expect(factor < 1)
 
     let resetStart = nowMS()
-    try engine.reset()
+    let didReset = try engine.reset()
+    #expect(didReset)
     print(String(format: "TargetSpeaker resetMS=%.2f", nowMS() - resetStart))
+    // The old worker could spend every callback resetting the same fresh
+    // model and never reach the next input packet under sustained load.
+    for _ in 0..<64 {
+        let repeatedReset = try engine.reset()
+        try #require(!repeatedReset)
+    }
     let comparisonFrames = frames.prefix(20)
     let replay = try comparisonFrames.map { try engine.process($0) }
     let other = try TargetSpeaker(directory: directory, reference: alternate)
     let changed = try comparisonFrames.map { try other.process($0) }
     let original = output.prefix(comparisonFrames.count).flatMap { $0 }
     let replayed = replay.flatMap { $0 }
+    let nextGap = try engine.reset()
+    #expect(nextGap)
     let replaced = changed.flatMap { $0 }
     try #require(replayed.count == original.count && replaced.count == original.count)
     #expect(zip(replayed, original).allSatisfy { abs($0 - $1) < 1e-5 })

@@ -4,12 +4,20 @@ import SwiftUI
 /// warning until another stream starts, without retaining the audio.
 struct DeliveryWarning {
     private(set) var dropped = false
+    private(set) var delayed = false
+    var needsAttention: Bool { dropped || delayed }
 
     mutating func observe(_ stats: TransportStats) {
         if stats.inputDrops > 0 || stats.outputDrops > 0 { dropped = true }
+        if stats.stalled { delayed = true }
     }
 
     func message(running: Bool, text: PanelText) -> String? {
+        if delayed && !dropped {
+            return running
+                ? text("收音有延迟，读完请稍等再松开", "Audio delay detected. Wait a moment before stopping")
+                : text("上次收音有延迟，请核对最后几个字", "Audio was delayed in the last session. Check the last words")
+        }
         guard dropped else { return nil }
         return running
             ? text("音频有丢失，可能漏字，请核对这次听写", "Audio dropped. Check this dictation for missing words")

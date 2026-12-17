@@ -405,7 +405,7 @@ final class Controller {
                 self?.pipeline?.silence()
                 self?.startTask?.cancel()
                 self?.pendingTopology?.cancel()
-                self?.pipeline?.stop()
+                self?.pipeline?.stop(waitForWorker: true)
                 if let self { self.systemRouting.release(anotherProducer: Controller.anotherProducer) }
                 self?.preparation?.cancel()
                 Matcher.shutDown()
@@ -444,7 +444,7 @@ final class Controller {
 
     var needsAttention: Bool { !isRunning && !["Starting…", "Ready"].contains(status) }
     var menuBarSymbol: String {
-        if needsAttention || (isRunning && deliveryWarning.dropped) { return "exclamationmark.triangle" }
+        if needsAttention || (isRunning && deliveryWarning.needsAttention) { return "exclamationmark.triangle" }
         if isEnrollingSpeaker { return "mic.circle.fill" }
         if !speakerEnabled && (!noiseRemoval || strength == 0) { return "waveform.slash" }
         if isRunning { return "waveform.circle.fill" }
@@ -853,29 +853,50 @@ func check(mic: String, output: String) -> Never {
             try p.start()
             var perSecond = [Int]()
             var previous = TransportStats()
+            var previousTime = ProcessInfo.processInfo.systemUptime
             for mix: Float in [1, 0, 1, 0] {
                 p.setMix(mix)
                 for _ in 0..<20 {
                     Thread.sleep(forTimeInterval: 0.05)
                     guard !Controller.anotherProducer, (try? deviceIsRunning(virtual.id)) == false else {
-                        p.stop()
+                        p.stop(waitForWorker: true)
+                        AppLog.shared.flush()
                         print("Stopped check because the virtual mic is in use")
                         exit(1)
                     }
                 }
                 let current = p.stats
-                guard current.progressed(since: previous), p.onIntendedDevices else {
-                    p.stop()
-                    print("Audio check failed: capture or output stalled, invalid or dropping samples")
+                let now = ProcessInfo.processInfo.systemUptime
+                let intended = p.onIntendedDevices
+                guard current.coversInterval(since: previous, seconds: now - previousTime,
+                                             inputRate: p.inputRate, outputRate: p.outputRate), intended else {
+                    p.stop(waitForWorker: true)
+                    AppLog.shared.flush()
+                    print("Audio check failed at second", perSecond.count + 1, "duration", now - previousTime,
+                          "intendedRoute", intended, "invalid", current.invalid, "interrupted", current.interrupted,
+                          "received", current.received - previous.received,
+                          "delivered", current.delivered - previous.delivered,
+                          "inputDrops", current.inputDrops - previous.inputDrops,
+                          "outputDrops", current.outputDrops - previous.outputDrops,
+                          "startupPadding", current.startupPadding - previous.startupPadding,
+                          "padding", current.padding - previous.padding)
                     exit(1)
                 }
                 perSecond.append(current.delivered - previous.delivered)
+                previousTime = now
                 previous = current
+            }
+            let finished = p.stop(waitForWorker: true)
+            AppLog.shared.flush()
+            guard finished, p.stats.continuous(since: previous) else {
+                print("Audio check failed during shutdown", "workerFinished", finished, "interrupted", p.stats.interrupted,
+                      "stalled", p.stats.stalled, "invalid", p.stats.invalid)
+                exit(1)
             }
             print(modelName, p.framesDone, "frames in 4 s, delivered samples (on/off/on/off)", perSecond,
                   String(format: "%.2f ms per frame", p.msPerFrame))
-            p.stop()
         } catch {
+            AppLog.shared.flush()
             print(modelName, "failed:", error)
             exit(1)
         }

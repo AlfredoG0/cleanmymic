@@ -98,13 +98,18 @@ nonisolated final class TargetSpeaker {
         #endif
     }
 
-    func reset() throws {
+    /// One expensive native reset per interrupted inference. During a stall
+    /// several input gaps may arrive before another full packet is processed.
+    @discardableResult
+    func reset() throws -> Bool {
         #if RECOVERY
         // The pinned runtime preserves explicit enrollment across Reset. Require the
         // enrolled stream's shortened first packet again, never a passthrough packet.
         guard !failed else { throw Failure.invalidOutput }
+        guard !first else { return false }
         SherpaOnnxOnlineSpeechDenoiserReset(handle)
         first = true
+        return true
         #else
         throw Failure.unavailable
         #endif

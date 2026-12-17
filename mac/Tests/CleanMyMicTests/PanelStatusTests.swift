@@ -6,6 +6,20 @@ import Testing
     private let chinese = PanelText(language: "zh-Hans-CN")
     private let english = PanelText(language: "en-CN")
 
+    @Test func aLateStreamWarnsAboutTheTailAndActualLossTakesPriority() {
+        var warning = DeliveryWarning()
+        #expect(!warning.needsAttention)
+        warning.observe(TransportStats(stalled: true))
+        #expect(warning.needsAttention && !warning.dropped)
+        #expect(warning.message(running: true, text: chinese)?.contains("稍等") == true)
+        #expect(warning.message(running: false, text: chinese)?.contains("最后几个字") == true)
+        warning.observe(TransportStats(outputDrops: 1))
+        #expect(warning.dropped)
+        #expect(warning.message(running: true, text: chinese)?.contains("漏字") == true)
+        #expect(warning.message(running: false, text: english)?.contains("dropped") == true)
+        #expect(!DeliveryWarning().needsAttention)
+    }
+
     @Test func aShortSessionWithRealLossLeavesAWarningUntilTheNextStream() {
         for stats in [TransportStats(inputDrops: 1), TransportStats(outputDrops: 1)] {
             var warning = DeliveryWarning()

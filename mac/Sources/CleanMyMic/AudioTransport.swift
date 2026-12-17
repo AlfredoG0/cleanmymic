@@ -13,14 +13,31 @@ nonisolated struct TransportStats: Sendable {
     var outputDrops = 0
     var startupPadding = 0
     var padding = 0
+    var stalled = false
     var lastSignal = 0
     var invalid = false
+    var interrupted = false
+
+    func continuous(since earlier: Self) -> Bool {
+        !invalid && !earlier.invalid && !interrupted && !earlier.interrupted && !stalled && !earlier.stalled
+            && inputDrops == earlier.inputDrops && outputDrops == earlier.outputDrops && padding == earlier.padding
+    }
 
     func progressed(since earlier: Self) -> Bool {
         // The first check may include priming, but silence must not dominate it.
-        !invalid && !earlier.invalid && received > earlier.received && delivered > earlier.delivered
-            && inputDrops == earlier.inputDrops && outputDrops == earlier.outputDrops
-            && padding == earlier.padding && startupPadding - earlier.startupPadding <= delivered - earlier.delivered
+        continuous(since: earlier) && received > earlier.received && delivered > earlier.delivered
+            && startupPadding - earlier.startupPadding <= delivered - earlier.delivered
+    }
+
+    /// The hardware check runs for one second per mode. A stopped device can
+    /// deliver one packet, then stop calling us entirely without any underruns.
+    func coversInterval(since earlier: Self, seconds: Double, inputRate: Double, outputRate: Double) -> Bool {
+        guard progressed(since: earlier), seconds.isFinite, seconds > 0,
+              inputRate.isFinite, inputRate > 0, outputRate.isFinite, outputRate > 0 else { return false }
+        let startup = Double(startupPadding - earlier.startupPadding) / outputRate
+        let required = seconds * 0.9
+        return Double(received - earlier.received) / inputRate + startup >= required
+            && Double(delivered - earlier.delivered) / outputRate + startup >= required
     }
 
     func signalState(since previous: Int, rate: Double) -> SignalState {
@@ -49,7 +66,8 @@ nonisolated final class AudioTransport: @unchecked Sendable {
     private var stopped = false
     private var primed = false
     private var workerWaiting = false
-    private var discontinuity = false
+    private var inputDiscontinuity = false
+    private var consecutivePadding = 0
     private var counters = TransportStats()
     private var inputScratch: [Float]
     private var outputScratch: [Float]
@@ -59,11 +77,14 @@ nonisolated final class AudioTransport: @unchecked Sendable {
         outputFormat = output
         inputChunk = Int(ceil(input.rate / 100))
         let burst = Double(min(80, max(20, burstMilliseconds)))
-        inputLimit = max(8 * inputChunk, Int(ceil(input.rate * burst * 2.5 / 1000)))
-        // Studio can drain 80 ms of accepted input before playback runs
-        // again. Keep the 20 ms reserve and one 10 ms block for callbacks
-        // that split a block. The priming threshold and drift target stay put.
-        let outputMilliseconds = max(110, 2 * burst + 40)
+        // An 80 ms separation packet can straddle a brief scheduling stall.
+        // Preserve up to four packets, without priming playback with all four.
+        let separation = burst == 80
+        let inputMilliseconds = separation ? 4 * burst : max(80, 2.5 * burst)
+        inputLimit = max(8 * inputChunk, Int(ceil(input.rate * inputMilliseconds / 1000)))
+        // Studio can drain its entire input queue before playback runs again.
+        // Keep its reserve and one 10 ms block for split playback callbacks.
+        let outputMilliseconds = separation ? 4 * burst : inputMilliseconds + burst + 10
         outputLimit = Int(ceil(output.rate * outputMilliseconds / 1000))
         primingFrames = Int(ceil(output.rate * burst / 1000))
         outputPerInput = output.rate / input.rate
@@ -84,8 +105,31 @@ nonisolated final class AudioTransport: @unchecked Sendable {
         lock.withLock { stopLocked() }
     }
 
+    // Latch an unexpected end even if an earlier part of this interval was healthy.
+    // A late callback after deliberate shutdown must not replace the stop reason.
+    func interrupt() -> Bool {
+        lock.withLock {
+            guard !stopped else { return false }
+            counters.interrupted = true
+            stopLocked()
+            return true
+        }
+    }
+
     private func stopLocked() {
         guard !stopped else { return }
+        // A paused playback device calls no render callback at all. Keep an
+        // indication of a late tail when closing, never deliver it after stop.
+        let normalOutput = max(primingFrames, renderPacket, inputBurstAtOutputRate)
+        let extraOutput = Double(max(0, output.count - normalOutput))
+        let queuedInput = Double(input.count) * outputPerInput
+        let threshold = outputFormat.rate * 0.1
+        // Do not turn a single ordinary input callback arriving just before
+        // stop into a warning. Beyond that, both queues contribute to the tail.
+        let inputBacklog = queuedInput > Double(inputBurstAtOutputRate)
+        if extraOutput >= threshold || (inputBacklog && extraOutput + queuedInput >= threshold) {
+            counters.stalled = true
+        }
         stopped = true
         input.clear()
         output.clear()
@@ -130,7 +174,7 @@ nonisolated final class AudioTransport: @unchecked Sendable {
         }
         let dropped = overflow + input.trim(to: limit)
         counters.inputDrops += dropped
-        if dropped > 0 { discontinuity = true }
+        if dropped > 0 { inputDiscontinuity = true }
         inputBurstAtOutputRate = Int(ceil(Double(count) * outputPerInput))
         counters.received += count
         if input.count >= inputChunk && workerWaiting {
@@ -149,8 +193,8 @@ nonisolated final class AudioTransport: @unchecked Sendable {
                 return nil
             }
             if input.count >= inputChunk {
-                let gap = discontinuity
-                discontinuity = false
+                let gap = inputDiscontinuity
+                inputDiscontinuity = false
                 _ = samples.withUnsafeMutableBufferPointer { input.read(into: $0) }
                 lock.unlock()
                 return gap
@@ -176,14 +220,21 @@ nonisolated final class AudioTransport: @unchecked Sendable {
         let packet = max(inputBurstAtOutputRate, renderPacket)
         let limit = max(outputLimit, packet + primingFrames, initial)
         let dropped = overflow + output.trim(to: limit)
+        // The worker has already processed this audio. Trimming playback must
+        // not reset the separator and discard the next, continuous input block.
         counters.outputDrops += dropped
-        if dropped > 0 { discontinuity = true }
     }
 
     static func silence(_ list: UnsafeMutablePointer<AudioBufferList>) {
         for buffer in UnsafeMutableAudioBufferListPointer(list) {
             if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
         }
+    }
+
+    private func padPlayback(_ count: Int) {
+        counters.padding += count
+        consecutivePadding += count
+        if Double(consecutivePadding) >= outputFormat.rate * 0.1 { counters.stalled = true }
     }
 
     func render(_ list: UnsafeMutablePointer<AudioBufferList>) {
@@ -210,7 +261,7 @@ nonisolated final class AudioTransport: @unchecked Sendable {
                 if counters.delivered == 0 {
                     counters.startupPadding += count
                 } else {
-                    counters.padding += count
+                    padPlayback(count)
                 }
                 return
             }
@@ -225,8 +276,11 @@ nonisolated final class AudioTransport: @unchecked Sendable {
             counters.lastSignal = counters.delivered + last + 1
         }
         counters.delivered += copied
-        counters.padding += count - copied
-        if copied < count { primed = false }
+        if copied > 0 { consecutivePadding = 0 }
+        if copied < count {
+            padPlayback(count - copied)
+            primed = false
+        }
         for buffer in buffers.prefix(2) {
             guard let destination = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
             for index in 0..<copied {

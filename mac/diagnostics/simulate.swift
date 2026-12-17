@@ -70,6 +70,7 @@ struct Simulation {
     struct Capture {
         var samples: [Float] = []
         var sourceEnd = 0
+        var timingPassed = false
         let label: String
     }
 
@@ -80,8 +81,11 @@ struct Simulation {
                                     expectedSource: "test-headset", expectedOutput: cableUID,
                                     speakerProfile: profile) { print("Pipeline error", $0) }
         try pipeline.start()
-        defer { pipeline.stop() }
-        let start = now()
+        var stopped = false
+        defer {
+            if !stopped { pipeline.stop(waitForWorker: true) }
+        }
+        var maximumCallbackDelay = 0.0
         var captured = 0
         var rendered = 0
         var first: Double?
@@ -92,28 +96,38 @@ struct Simulation {
         var cable = [Float](repeating: 0, count: 1024)
         let padded = audio + [Float](repeating: 0, count: 24000)
         let threshold: Float = 0.002
+        reception.samples.reserveCapacity(padded.count * 2)
+        let start = now()
         while captured + 480 <= padded.count {
             let nextInput = Double(captured + 480) / 24000
             let nextOutput = Double(rendered + 512) / 48000
-            let remaining = start + min(nextInput, nextOutput) - now()
+            let deadline = start + min(nextInput, nextOutput)
+            let remaining = deadline - now()
             if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
+            maximumCallbackDelay = max(maximumCallbackDelay, now() - deadline)
             if nextInput <= nextOutput {
                 var packet = Array(padded[captured..<(captured + 480)])
                 if toggle && captured == 48_000 { pipeline.setMix(0) }
                 if toggle && captured == 96_000 { pipeline.setMix(1) }
                 try DeviceStream.tick(input: true, samples: &packet)
                 captured += 480
-                if packet.contains(where: { abs($0) > threshold }) {
-                    firstSignal = firstSignal ?? captured
-                    endSignal = captured
+                if let last = packet.lastIndex(where: { abs($0) > threshold }) {
+                    let packetStart = captured - packet.count
+                    if firstSignal == nil, let firstIndex = packet.firstIndex(where: { abs($0) > threshold }) {
+                        firstSignal = packetStart + firstIndex
+                    }
+                    endSignal = packetStart + last + 1
                 }
             } else {
                 try DeviceStream.tick(input: false, samples: &cable)
                 rendered += 512
                 if first == nil && pipeline.samplesDelivered > 0 { first = now() - start }
-                if cable.contains(where: { abs($0) > threshold }) {
-                    firstAudible = firstAudible ?? rendered
-                    lastAudible = rendered
+                if let last = cable.lastIndex(where: { abs($0) > threshold }) {
+                    let packetStart = rendered - cable.count / 2
+                    if firstAudible == nil, let firstIndex = cable.firstIndex(where: { abs($0) > threshold }) {
+                        firstAudible = packetStart + firstIndex / 2
+                    }
+                    lastAudible = packetStart + last / 2 + 1
                 }
                 for index in stride(from: 0, to: cable.count, by: 2) {
                     reception.samples.append(cable[index])
@@ -121,21 +135,29 @@ struct Simulation {
                 }
             }
         }
+        let finished = pipeline.stop(waitForWorker: true)
+        stopped = true
         let counters = pipeline.stats
+        guard finished, !counters.interrupted else { throw StreamFailure.processing }
         let tail = Double(lastAudible) / 48000 - Double(endSignal) / 24000
         guard let firstAudible, let firstSignal, let first else { throw StreamFailure.buffer }
         let onset = Double(firstAudible) / 48000 - Double(firstSignal) / 24000
-        print(label, String(format: "onsetDifference=%.1fms", onset * 1000),
+        print(label, String(format: "maxSimulatorDelay=%.1fms", maximumCallbackDelay * 1000),
+              String(format: "onsetDifference=%.1fms", onset * 1000),
               String(format: "firstDelivery=%.1fms tailDifference=%.1fms", first * 1000, tail * 1000),
               "captured", counters.received, "delivered", counters.delivered, "inputDrops", counters.inputDrops,
               "outputDrops", counters.outputDrops, "startupZeros", counters.startupPadding, "gapZeros", counters.padding)
         // One second of trailing input lets us *observe* discarded audio at each possible
         // release instant. Bound delays and artificial padding independently of throughput.
-        guard (0...0.4).contains(first), (-0.04...0.45).contains(onset), (-0.04...0.45).contains(tail),
-              counters.padding <= 2400, lastAudible > 0, !counters.invalid, counters.inputDrops == 0,
-              counters.outputDrops == 0, Double(counters.delivered) / Double(rendered) > 0.9 else {
-            throw StreamFailure.buffer
-        }
+        // Report every timing failure without hiding the later modes or cutoff results.
+        // Malformed audio still aborts immediately.
+        guard !counters.invalid, lastAudible > 0 else { throw StreamFailure.buffer }
+        reception.timingPassed = counters.received == captured
+            && counters.delivered + counters.startupPadding + counters.padding == rendered
+            && (0...0.4).contains(first)
+            && (-0.04...0.45).contains(onset) && (-0.04...0.45).contains(tail)
+            && !counters.stalled && counters.padding <= 2400 && counters.inputDrops == 0 && counters.outputDrops == 0
+            && Double(counters.delivered) / Double(rendered) > 0.9
         reception.sourceEnd = endSignal * 2
         return reception
     }
@@ -169,15 +191,25 @@ struct Simulation {
             run(model: model, profile: profile, audio: audio)
         ]
         let expected = MandarinBenchmark.letters(MandarinBenchmark.phrases[1])
-        for capture in captures {
+        var exactMatches = 0
+        var emptyTranscripts = 0
+        for (index, capture) in captures.enumerated() {
+            print("Trial", index + 1, capture.label, capture.timingPassed ? "timing passed" : "timing failed")
             for milliseconds in [0, 100, 250, 500] {
                 let end = capture.sourceEnd + milliseconds * 48
                 guard end <= capture.samples.count else { throw StreamFailure.buffer }
                 let received = Array(capture.samples.prefix(end))
                 let words = try await MandarinBenchmark.transcribe(received, at: scratch.appendingPathComponent("cutoff.wav"))
-                let errors = MandarinBenchmark.editDistance(expected, MandarinBenchmark.letters(words))
+                let recognized = MandarinBenchmark.letters(words)
+                let errors = MandarinBenchmark.editDistance(expected, recognized)
+                if errors == 0 { exactMatches += 1 }
+                if recognized.isEmpty { emptyTranscripts += 1 }
                 print(capture.label, "releaseMS=\(milliseconds) edits=\(errors)/\(expected.count)")
             }
         }
+        let failed = captures.filter { !$0.timingPassed }
+        print("Exact transcripts", exactMatches, "of", captures.count * 4, "empty", emptyTranscripts)
+        print("Failed timing checks", failed.count, "of", captures.count)
+        if !failed.isEmpty || emptyTranscripts > 0 { exit(1) }
     }
 }

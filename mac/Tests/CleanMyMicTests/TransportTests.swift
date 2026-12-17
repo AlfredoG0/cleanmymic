@@ -276,8 +276,180 @@ func studioPreservesShortHeadsetBacklogInOrder(_ rate: Int, _ splitBlock: Bool) 
     #expect(transport.queuedAt48k == 0)
 }
 
+@Test func extraStudioReserveAppliesOnlyToBluetoothDictation() {
+    for transport in [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                      kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeUSB] {
+        let source = AudioDevice(id: 1, uid: "test", name: "Test", inputs: true, outputs: false, transport: transport)
+        let expected = source.isBluetooth ? 40 : 20
+        #expect(Pipeline.reserveMilliseconds(source: source, preview: false, separating: false) == expected)
+        #expect(Pipeline.reserveMilliseconds(source: source, preview: true, separating: false) == 20)
+        #expect(Pipeline.reserveMilliseconds(source: source, preview: false, separating: true) == 80)
+    }
+}
+
+@Test func bluetoothResumeToleratesOneLatePacketAcrossPlaybackPhases() throws {
+    let source = AudioDevice(id: 1, uid: "headset", name: "Headset", inputs: true, outputs: false,
+                             transport: kAudioDeviceTransportTypeBluetooth)
+    let reserve = Pipeline.reserveMilliseconds(source: source, preview: false, separating: false)
+    // Simulated clock in 48 kHz frames. Two 10 ms worker blocks per Bluetooth packet,
+    // except the initial partial resampler block. One packet is late on re-enabling
+    // cleanup. Playback must continue even when callbacks split a 10 ms block.
+    let block = [Float](repeating: 0.25, count: 480)
+    for phase in stride(from: 0, to: 512, by: 8) {
+        let transport = try bridge(burst: reserve)
+        var drift = DriftResampler(targetFill: 48 * reserve)
+        var nextPlayback = phase
+        var workerClock = 0
+        for packet in 1...25 {
+            let delay = packet == 21 ? 960 : 0
+            let processing = (11...20).contains(packet) ? 1 : 36
+            workerClock = max(packet * 960 + delay, workerClock)
+            let blocks = packet == 1 ? 1 : 2
+            for _ in 0..<blocks {
+                workerClock += processing
+                while nextPlayback <= workerClock {
+                    _ = stereoRender(transport, frames: 512)
+                    nextPlayback += 512
+                }
+                transport.enqueue(drift.process(block, currentFill: transport.queuedAt48k))
+            }
+        }
+        let stats = transport.stats
+        try #require(!stats.invalid && stats.delivered > 0)
+        try #require(stats.startupPadding <= 75 * 48)
+        try #require(stats.padding == 0 && stats.outputDrops == 0, "playback phase \(phase)")
+    }
+}
+
+@Test func bluetoothStudioPreservesItsReserveWhileDrainingTheFullInputQueue() throws {
+    let transport = try bridge(burst: 40)
+    let block = [Float](repeating: 0.25, count: 480)
+    for _ in 0..<6 { transport.enqueue(block) }
+    try #require(stereoRender(transport, frames: 512).allSatisfy { $0 == 0.25 })
+    var packet = [Float](repeating: 0.125, count: 480)
+    for _ in 0..<5 { withBuffer(&packet) { transport.receive($0) } }
+    var chunk = [Float](repeating: 0, count: 240)
+    for _ in 0..<10 {
+        try #require(transport.take(into: &chunk) == false)
+        transport.enqueue(block)
+    }
+    #expect(transport.stats.inputDrops == 0 && transport.stats.outputDrops == 0)
+    #expect(transport.queuedAt48k == 16 * 480 - 512)
+}
+
+@Test func speakerCanCatchUpAfterAQuarterSecondStallWithoutDiscardingAcceptedSpeech() throws {
+    let transport = try bridge(burst: 80)
+    var input = [Float](repeating: 0.25, count: 480)
+    for _ in 0..<13 { withBuffer(&input) { transport.receive($0) } }
+    try #require(transport.stats.inputDrops == 0)
+    var taken = [Float](repeating: 0, count: 240)
+    for _ in 0..<26 {
+        try #require(transport.take(into: &taken) == false)
+        try #require(taken == [Float](repeating: 0.25, count: 240))
+    }
+    // One queued packet plus three completed packets before playback runs.
+    for index in 1...4 {
+        transport.enqueue([Float](repeating: Float(index) / 8, count: 3840))
+    }
+    try #require(transport.stats.outputDrops == 0)
+    for index in 1...4 {
+        let block = stereoRender(transport, frames: 3840)
+        try #require(block.allSatisfy { $0 == Float(index) / 8 })
+    }
+    #expect(transport.stats.padding == 0)
+}
+
+@Test func outputBackpressureDoesNotInvalidateContinuousMicrophoneHistory() throws {
+    let transport = try bridge(burst: 80)
+    var input = [Float](repeating: 0.25, count: 480)
+    withBuffer(&input) { transport.receive($0) }
+    for _ in 0..<6 { transport.enqueue([Float](repeating: 0.25, count: 3840)) }
+    try #require(transport.stats.outputDrops > 0)
+    try #require(transport.stats.inputDrops == 0)
+    var taken = [Float](repeating: 0, count: 240)
+    #expect(transport.take(into: &taken) == false)
+    #expect(transport.take(into: &taken) == false)
+    #expect(taken.allSatisfy { $0 == 0.25 })
+    _ = stereoRender(transport, frames: 512)
+    #expect(transport.stats.delivered == 512)
+    #expect(!transport.stats.progressed(since: TransportStats()))
+}
+
+@Test(arguments: [24_000, 44_100, 48_000])
+func transportFlagsOnlySustainedPlaybackPaddingAfterStartup(_ rate: Int) throws {
+    let transport = try bridge(output: Double(rate))
+    let threshold = rate / 10
+    _ = stereoRender(transport, frames: threshold)
+    #expect(!transport.stats.stalled)
+    #expect(transport.stats.startupPadding == threshold)
+    for _ in 0..<3 {
+        transport.enqueue([Float](repeating: 0, count: rate / 50))
+        _ = stereoRender(transport, frames: rate / 50)
+        _ = stereoRender(transport, frames: threshold - 1)
+        #expect(!transport.stats.stalled)
+    }
+    _ = stereoRender(transport, frames: 1)
+    #expect(transport.stats.stalled)
+    #expect(transport.stats.inputDrops == 0 && transport.stats.outputDrops == 0)
+    transport.enqueue([Float](repeating: 0.5, count: rate / 50))
+    #expect(stereoRender(transport, frames: rate / 50).allSatisfy { $0 == 0.5 })
+    #expect(transport.stats.stalled)
+}
+
+@Test func stoppingWithALateTailWarnsWithoutSendingAnyMoreSpeech() throws {
+    for queuedPackets in 1...3 {
+        let transport = try bridge(burst: 80)
+        let packet = [Float](repeating: 0.25, count: 3840)
+        transport.enqueue(packet)
+        _ = stereoRender(transport, frames: packet.count)
+        for _ in 0..<queuedPackets { transport.enqueue(packet) }
+        try #require(transport.stats.outputDrops == 0)
+        transport.stop()
+        #expect(transport.stats.stalled == (queuedPackets == 3))
+        #expect(transport.queuedAt48k == 0)
+        #expect(stereoRender(transport, frames: 512).allSatisfy { $0 == 0 })
+    }
+    let delayedInput = try bridge(burst: 80)
+    var smallPacket = [Float](repeating: 0.125, count: 480)
+    for _ in 0..<6 { withBuffer(&smallPacket) { delayedInput.receive($0) } }
+    delayedInput.stop()
+    #expect(delayedInput.stats.stalled && delayedInput.stats.inputDrops == 0)
+}
+
+@Test func stopCountsTheCombinedBluetoothTailWithoutFlaggingOneNormalInputCallback() throws {
+    for packets in [1, 4, 5] {
+        let transport = try bridge(burst: 40)
+        transport.enqueue([Float](repeating: 0.25, count: 2880))
+        _ = stereoRender(transport, frames: 512)
+        var input = [Float](repeating: 0.125, count: 480)
+        for _ in 0..<packets { withBuffer(&input) { transport.receive($0) } }
+        #expect(transport.stats.inputDrops == 0 && transport.stats.outputDrops == 0)
+        transport.stop()
+        #expect(transport.stats.stalled == (packets == 5))
+    }
+    let speaker = try bridge(burst: 80)
+    speaker.enqueue([Float](repeating: 0.25, count: 7680))
+    var input = [Float](repeating: 0.125, count: 480)
+    withBuffer(&input) { speaker.receive($0) }
+    speaker.stop()
+    #expect(!speaker.stats.stalled)
+}
+
+@Test func intervalCoverageRejectsADeviceThatFallsSilentAfterOneCallback() {
+    let prior = TransportStats(received: 24000, delivered: 48000)
+    func covers(_ current: TransportStats) -> Bool {
+        current.coversInterval(since: prior, seconds: 1, inputRate: 24000, outputRate: 48000)
+    }
+    #expect(!covers(TransportStats(received: 24480, delivered: 48512)))
+    #expect(!covers(TransportStats(received: 24480, delivered: 96000)))
+    #expect(!covers(TransportStats(received: 48000, delivered: 48512)))
+    #expect(covers(TransportStats(received: 48000, delivered: 96000)))
+    let first = TransportStats(received: 21120, delivered: 41856, startupPadding: 6144)
+    #expect(first.coversInterval(since: TransportStats(), seconds: 1, inputRate: 24000, outputRate: 48000))
+}
+
 @Test func transportBoundsNormalQueuesAndPrimesForTheProcessingBlock() throws {
-    for (burst, inputBlocks, outputMilliseconds) in [(20, 8, 110), (40, 10, 120), (80, 20, 200)] {
+    for (burst, inputBlocks, outputMilliseconds) in [(20, 8, 110), (40, 10, 150), (80, 32, 320)] {
         for rate in [24000, 48000] {
             let transport = try bridge(output: Double(rate), burst: burst)
             let framesPerMillisecond = rate / 1000
@@ -288,9 +460,9 @@ func studioPreservesShortHeadsetBacklogInOrder(_ rate: Int, _ splitBlock: Bool) 
             transport.enqueue([0.25])
             #expect(stereoRender(transport, frames: 1) == [0.25, 0.25])
             let chunk = [Float](repeating: 0.5, count: rate / 100)
-            for _ in 0..<24 { transport.enqueue(chunk) }
+            for _ in 0..<40 { transport.enqueue(chunk) }
             #expect(transport.queuedAt48k == outputMilliseconds * 48)
-            let expectedDrops = prime - 1 + 24 * chunk.count - outputMilliseconds * framesPerMillisecond
+            let expectedDrops = prime - 1 + 40 * chunk.count - outputMilliseconds * framesPerMillisecond
             #expect(transport.stats.outputDrops == expectedDrops)
             #expect(stereoRender(transport, frames: chunk.count).allSatisfy { $0 == 0.5 })
 
@@ -300,7 +472,7 @@ func studioPreservesShortHeadsetBacklogInOrder(_ rate: Int, _ splitBlock: Bool) 
             }
             #expect(transport.stats.inputDrops == 0)
             var taken = [Float](repeating: 0, count: 240)
-            #expect(transport.take(into: &taken) == true)  // output overrun reported once
+            #expect(transport.take(into: &taken) == false)  // capture is still continuous
             #expect(transport.take(into: &taken) == false)
             for _ in 0..<3 { withBuffer(&input) { transport.receive($0) } }
             #expect(transport.stats.inputDrops == 240)
@@ -329,7 +501,7 @@ func studioPreservesShortHeadsetBacklogInOrder(_ rate: Int, _ splitBlock: Bool) 
     _ = stereoRender(transport, frames: 3840)
     #expect(transport.queuedAt48k == 48 * (110 - 10))
     #expect(transport.stats.outputDrops == (8192 / 80) * 3840 - 8192 - 110 * 384)
-    #expect(transport.take(into: &worker) == true)
+    #expect(transport.take(into: &worker) == false)
 }
 
 @Test func transportAccumulatesLargeRenderPacketsFromSmallWorkerBlocks() throws {
@@ -436,6 +608,34 @@ func studioPreservesShortHeadsetBacklogInOrder(_ rate: Int, _ splitBlock: Bool) 
     #expect(normalizedStrength(.nan) == 1)
     #expect(normalizedStrength(-2) == 0)
     #expect(normalizedStrength(3) == 1)
+}
+
+@Test func progressBeforeALastSecondFailureCannotPassTheCheck() throws {
+    let transport = try bridge()
+    let baseline = transport.stats
+    var packet = [Float](repeating: 0.125, count: 480)
+    withBuffer(&packet) { transport.receive($0) }
+    transport.enqueue([Float](repeating: 0.125, count: 960))
+    _ = stereoRender(transport, frames: 512)
+    let active = transport.stats
+    try #require(active.progressed(since: baseline))
+    let failed = transport.interrupt()
+    try #require(failed && transport.isStopped)
+    transport.stop()
+    let final = transport.stats
+    #expect(final.interrupted && !final.invalid)
+    #expect(!final.progressed(since: baseline))
+    #expect(!final.continuous(since: active))
+    #expect(stereoRender(transport, frames: 512).allSatisfy { $0 == 0 })
+}
+
+@Test func aLateCallbackAfterAnIntentionalStopCannotReportAnInterruption() throws {
+    let transport = try bridge()
+    let active = transport.stats
+    transport.stop()
+    let interrupted = transport.interrupt()
+    #expect(!interrupted && !transport.stats.interrupted)
+    #expect(transport.stats.continuous(since: active))
 }
 
 @Test func aRunningWorkerAloneCannotPassTheDeliveryCheck() {
