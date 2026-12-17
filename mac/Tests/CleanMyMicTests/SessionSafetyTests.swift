@@ -72,11 +72,12 @@ func staleWorkersCannotContaminateANewEnrolledStream() throws {
     let reference = (0..<TargetSpeaker.referenceCount).map { Float(0.04 * sin(0.052 * Double($0))) }
     let profile = try SpeakerProfile(directory: directory, reference: reference)
     let old = try profile.begin()
+    var oldPresence = SpeakerPresence()
     let superseded = try SpeakerStream(profile: profile)
     let session = try SpeakerStream(profile: profile)
     #expect(throws: CancellationError.self) { try superseded.reset() }
     #expect(throws: CancellationError.self) {
-        try profile.process(Array(reference.prefix(TargetSpeaker.inputCount)), generation: old)
+        try profile.process(Array(reference.prefix(TargetSpeaker.inputCount)), generation: old, presence: &oldPresence)
     }
     let packet = Array(reference.prefix(160))
     var output: [Float] = []

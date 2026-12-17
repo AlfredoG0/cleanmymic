@@ -54,6 +54,10 @@ nonisolated final class TakeRecorder {
         }
     }
 
+    func resetAlignment() {
+        rawDelay = Array(repeating: [Float](repeating: 0, count: hop), count: rawDelay.count)
+    }
+
     @discardableResult
     func append(raw: [Float], clean: [Float]) -> Bool {
         guard let rawFile, let cleanFile, raw.count == hop, clean.count == hop else { return false }

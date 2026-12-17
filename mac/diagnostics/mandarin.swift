@@ -225,12 +225,18 @@ extension MandarinBenchmark {
             throw TargetSpeaker.Failure.unavailable
         }
         let directory = URL(fileURLWithPath: folder)
-        let pairs = [
+        let validation = environment["AISHELL_SPLIT"] == "validation"
+        let pairs = validation ? [
+            ("00730202", "00730450"), ("05440038", "05440247"),
+            ("07170091", "07170014"), ("07490091", "07490047")
+        ] : [
             ("07360015", "07360022"), ("01390432", "01390359"),
             ("05350009", "05350209"), ("05900043", "05900401"),
             ("06930024", "06930029"), ("07020075", "07020017"),
             ("07110066", "07110083"), ("07160020", "07160086")
         ]
+        let groupSize = pairs.count / 2
+        print("AISHELL-3", validation ? "validation" : "development")
         func filename(_ identifier: String) -> String { "SSB\(identifier).wav" }
         let labels = try String(contentsOf: directory.appendingPathComponent("content.txt"), encoding: .utf8)
         let names = Set(pairs.map { filename($0.0) })
@@ -241,6 +247,19 @@ extension MandarinBenchmark {
             let text = stride(from: 1, to: fields.count, by: 2).map { fields[$0] }.joined()
             guard transcripts[String(name)] == nil else { throw StreamFailure.buffer }
             transcripts[String(name)] = letters(text)
+        }
+        let speakers = try String(contentsOf: directory.appendingPathComponent("spk-info.txt"), encoding: .utf8)
+        var groups: [String: String] = [:]
+        for line in speakers.split(whereSeparator: \.isNewline) {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            if fields.count >= 3 && fields[0].hasPrefix("SSB") {
+                groups[String(fields[0])] = String(fields[2])
+            }
+        }
+        guard Set(pairs.map { $0.0.prefix(4) }).count == pairs.count else { throw StreamFailure.buffer }
+        for (index, pair) in pairs.enumerated() {
+            let key = String(filename(pair.0).prefix(7))
+            guard groups[key] == (index < groupSize ? "male" : "female") else { throw StreamFailure.buffer }
         }
         let tracks = try pairs.map { try normalizedAudio(at: directory.appendingPathComponent(filename($0.0))) }
         var scores: [String: Scores] = [:]
@@ -259,8 +278,8 @@ extension MandarinBenchmark {
             }
             let profile = try SpeakerProfile(directory: URL(fileURLWithPath: assets),
                                              reference: Array(converted.prefix(TargetSpeaker.referenceCount)))
-            let sameGroup = speaker / 4 * 4 + (speaker + 1) % 4
-            let otherGroup = (speaker + 4) % 8
+            let sameGroup = speaker / groupSize * groupSize + (speaker + 1) % groupSize
+            let otherGroup = (speaker + groupSize) % pairs.count
             for (scenario, competitor, decibels) in [
                 ("alone", sameGroup, 0), ("other-only", sameGroup, 0),
                 ("same", sameGroup, 0), ("same", sameGroup, 6),
@@ -286,9 +305,15 @@ extension MandarinBenchmark {
                     errors.append(editDistance(expected, letters(transcription)))
                 }
                 var categories = [scenario]
+                // Do not silently lose long number strings to ASR text formatting.
+                // Keep every sample in the totals and report this subset separately.
+                let numerals = Set("零一二三四五六七八九十百千万亿点")
+                let numeric = words.filter { numerals.contains($0) }.count * 2 > words.count
+                if numeric && scenario == "alone" { categories.append("numeric-alone") }
                 if scenario == "same" || scenario == "cross" {
+                    if numeric { categories.append("numeric-overlap") }
                     categories += ["overlap", "overlap-\(decibels)dB", "overlap-target-\(speaker)"]
-                    if scenario == "same" { categories.append(speaker < 4 ? "two-male" : "two-female") }
+                    if scenario == "same" { categories.append(speaker < groupSize ? "two-male" : "two-female") }
                 }
                 for name in categories {
                     scores[name, default: Scores()].add(errors, length: expected.count)
@@ -296,8 +321,9 @@ extension MandarinBenchmark {
                 print("target=\(speaker) scenario=\(scenario) competingDB=\(decibels) chars=\(expected.count) edits=\(errors)")
             }
         }
-        guard scores["overlap"]?.cases == 32, scores["other-only"]?.cases == 8,
-              scores["alone"]?.cases == 8 else { throw StreamFailure.buffer }
+        guard scores["overlap"]?.cases == pairs.count * 4,
+              scores["other-only"]?.cases == pairs.count,
+              scores["alone"]?.cases == pairs.count else { throw StreamFailure.buffer }
         for (name, score) in scores.sorted(by: { $0.key < $1.key }) {
             print("total \(name) cases=\(score.cases) chars=\(score.characters) raw/studio/speaker=\(score.errors)")
         }

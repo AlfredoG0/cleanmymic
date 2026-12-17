@@ -172,6 +172,11 @@ private struct PanelActivityView: View {
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+        } else if let message = controller.deliveryWarning.message(running: controller.isRunning, text: text) {
+            Label(message, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

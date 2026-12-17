@@ -9,6 +9,18 @@ struct CleanMyMicApp: App {
 
     init() {
         let args = CommandLine.arguments
+        // Launch via LaunchServices to check the installed app's own consent before
+        // replacing a working copy. No prompt, audio stream, settings or route change.
+        if args.count == 2, args[1] == "--microphone-status" {
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .authorized: print("authorized")
+            case .notDetermined: print("notDetermined")
+            case .denied: print("denied")
+            case .restricted: print("restricted")
+            @unknown default: print("unknown")
+            }
+            exit(0)
+        }
         if args.count == 4, args[1] == "--check" { check(mic: args[2], output: args[3]) }
         _controller = State(initialValue: Controller())
     }
@@ -324,6 +336,7 @@ final class Controller {
 
     private var signalTask: Task<Void, Never>?
     private(set) var signalState: SignalState = .idle
+    private(set) var deliveryWarning = DeliveryWarning()
     var panelVisible = false {
         didSet {
             signalTask?.cancel()
@@ -411,7 +424,7 @@ final class Controller {
 
     var needsAttention: Bool { !isRunning && !["Starting…", "Ready"].contains(status) }
     var menuBarSymbol: String {
-        if needsAttention { return "exclamationmark.triangle" }
+        if needsAttention || (isRunning && deliveryWarning.dropped) { return "exclamationmark.triangle" }
         if isEnrollingSpeaker { return "mic.circle.fill" }
         if !speakerEnabled && (!noiseRemoval || strength == 0) { return "waveform.slash" }
         if isRunning { return "waveform.circle.fill" }
@@ -560,6 +573,7 @@ final class Controller {
         pipeline?.silence()
         previous?.cancel()
         let gen = generation, old = pipeline
+        if let old { deliveryWarning.observe(old.stats) }
         pipeline = nil
         isRunning = false
         status = "Starting…"
@@ -658,6 +672,8 @@ final class Controller {
                                                 speakerProfile: speakerEnabled ? speakerProfile : nil, onError: onError)
             guard gen == generation else { return await Self.stop(p) }  // switched again while this one loaded
             pipeline = p
+            deliveryWarning = DeliveryWarning()
+            deliveryWarning.observe(p.stats)
             recordingUnavailable = p.recordingUnavailable
             p.setMix(mix)
             p.setStudioPolish(studioPolish)
@@ -686,6 +702,7 @@ final class Controller {
                     return
                 }
                 lastHealthy = Date()
+                if !deliveryWarning.dropped { deliveryWarning.observe(p.stats) }
                 if recordingUnavailable != p.recordingUnavailable { recordingUnavailable = p.recordingUnavailable }
                 if !playbackWatch.advanced(to: p.samplesDelivered) {
                     AppLog.shared.error("mic", "playback stall: delivered=\(p.samplesDelivered) frames=\(p.framesDone) msPerFrame=\(String(format: "%.2f", p.msPerFrame)) canRestart=\(playbackWatch.canRestart)")
@@ -758,6 +775,7 @@ final class Controller {
         pipeline?.silence()
         previous?.cancel()
         let old = pipeline
+        if let old { deliveryWarning.observe(old.stats) }
         pipeline = nil
         status = message
         isRunning = false

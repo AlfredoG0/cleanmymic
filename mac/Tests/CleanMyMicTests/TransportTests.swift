@@ -437,3 +437,34 @@ private nonisolated func withBuffer(_ samples: inout [Float], channels: UInt32 =
     #expect(transport.stats.received == before)
     #expect(samples.allSatisfy { $0 == 0 })
 }
+
+@Test func pairedWavFilesDropOldMarkersAndStayAlignedAcrossOverruns() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let take = try #require(TakeRecorder(dir: directory, micName: "mic", modelName: "studio",
+                                        mix: 0, studioPolish: false, look: 2))
+    let silence = [Float](repeating: 0, count: hop)
+    let tone = [Float](repeating: 0.25, count: hop)
+    for index in 0..<12 {
+        try #require(take.append(raw: tone, clean: index < 3 ? silence : tone))
+    }
+    take.resetAlignment()
+    for _ in 0..<12 {
+        try #require(take.append(raw: silence, clean: silence))
+    }
+    take.close()
+    let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    let audio = files.filter { $0.pathExtension == "wav" }
+    try #require(audio.count == 2)
+    for url in audio {
+        let file = try AVAudioFile(forReading: url)
+        try #require(file.length == 24 * hop)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 24 * AVAudioFrameCount(hop)))
+        try file.read(into: buffer)
+        let channel = try #require(buffer.floatChannelData?[0])
+        let samples = UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+        #expect(samples.prefix(3 * hop).allSatisfy { $0 == 0 })
+        #expect(samples[(3 * hop)..<(12 * hop)].allSatisfy { $0 == 0.25 })
+        #expect(samples.suffix(12 * hop).allSatisfy { $0 == 0 })
+    }
+}

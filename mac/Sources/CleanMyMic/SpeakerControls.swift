@@ -60,8 +60,8 @@ struct SpeakerControls: View {
         return controller.speakerFailure ?? text("未能录入，请在安静处重试", "Setup failed. Try again in a quiet place")
     }
     private var limitations: String {
-        text("可能漏词或混入旁人声音，读完请稍等半秒再松开",
-             "May miss words or let other voices through. Wait half a second before stopping")
+        text("按下听写键后等约 1 秒开口，读完等半秒再松开，仍可能漏词或混入旁人声音",
+             "Wait about 1 second before speaking and half a second before stopping. Words may be missed or other voices may get through")
     }
 
     var body: some View {

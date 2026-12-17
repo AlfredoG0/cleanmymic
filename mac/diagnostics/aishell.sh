@@ -3,7 +3,11 @@
 # Optional argument: a directory with the same files for offline validation.
 set -euo pipefail
 cd "$(dirname "$0")"
-checksums="$PWD/aishell.sha256"
+case "${AISHELL_SPLIT:-development}" in
+  development) checksums="$PWD/aishell.sha256" ;;
+  validation) checksums="$PWD/aishell-validation.sha256" ;;
+  *) echo "AISHELL_SPLIT must be development or validation" >&2; exit 2 ;;
+esac
 base="https://huggingface.co/datasets/AISHELL/AISHELL-3/resolve/f20d5db4a31fe779ef07bb1af4ea92da5c786622/test"
 if [[ $# -eq 0 ]]; then
   folder="$(mktemp -d)"
@@ -11,6 +15,7 @@ if [[ $# -eq 0 ]]; then
   while read -r digest name; do
     case "$name" in
       content.txt) url="$base/$name" ;;
+      spk-info.txt) url="${base%/test}/$name" ;;
       SSB????????.wav) url="$base/wav/${name:0:7}/$name" ;;
       *) exit 2 ;;
     esac

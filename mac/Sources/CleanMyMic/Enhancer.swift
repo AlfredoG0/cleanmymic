@@ -200,7 +200,21 @@ nonisolated final class Enhancer {
 
     /// Called by the worker, never by the UI or the device callback.
     func setRecovery(_ resources: RecoveryResources?, discontinuity: Bool = false) {
-        if discontinuity || resources == nil || mix == 0 { recovery = nil }
+        if discontinuity {
+            // Audio on either side of an overrun is not adjacent. Discard the raw
+            // delay and overlap as well as the recurrent and post-processing state.
+            let silence = [Float](repeating: 0, count: hop)
+            dry = Delay(1 + look, silence)
+            previous = silence
+            tail = silence
+            state = initialState
+            preamp.reset()
+            polish.reset()
+            wasBypassed = false
+            resumeHops = 0
+            recovery = nil
+        }
+        if resources == nil || mix == 0 { recovery = nil }
         if let resources, mix > 0, recovery == nil, QuietWords.supports(self) {
             recovery = QuietWords(resources)
         }

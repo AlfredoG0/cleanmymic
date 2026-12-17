@@ -46,7 +46,6 @@ nonisolated final class SpeakerProfile: @unchecked Sendable {
     private let engine: TargetSpeaker
     private let resources: RecoveryResources
     private let voice: [Float]
-    private var presence = SpeakerPresence()
     private var generation = 0
 
     init(directory: URL, reference: [Float]) throws {
@@ -89,14 +88,13 @@ nonisolated final class SpeakerProfile: @unchecked Sendable {
             if let owner, owner != generation { throw CancellationError() }
             if generation > 0 {
                 try engine.reset()
-                presence = SpeakerPresence()
             }
             generation += 1
             return generation
         }
     }
 
-    func process(_ packet: [Float], generation requested: Int) throws -> [Float] {
+    func process(_ packet: [Float], generation requested: Int, presence: inout SpeakerPresence) throws -> [Float] {
         try lock.withLock {
             guard requested > 0, requested == generation else { throw CancellationError() }
             let isolated = try engine.process(packet)
@@ -116,6 +114,8 @@ nonisolated final class SpeakerStream {
     static let burstMilliseconds = TargetSpeaker.inputCount * 1000 / TargetSpeaker.sampleRate
     private let profile: SpeakerProfile
     private var generation: Int
+    // Keep recent speech on the worker, never on the retained enrollment.
+    private var presence = SpeakerPresence()
     private var input = SampleRing(capacity: TargetSpeaker.inputCount * 2)
     private var packet = [Float](repeating: 0, count: TargetSpeaker.inputCount)
     private let toCable: MonoRateConverter
@@ -129,6 +129,7 @@ nonisolated final class SpeakerStream {
 
     func reset() throws {
         generation = try profile.begin(replacing: generation)
+        presence = SpeakerPresence()
         input.clear()
         toCable.reset()
         missingPackets = 0
@@ -140,7 +141,7 @@ nonisolated final class SpeakerStream {
         guard input.count >= packet.count else { return [] }
         _ = packet.withUnsafeMutableBufferPointer { input.read(into: $0) }
         for index in packet.indices { packet[index] = max(-1, min(1, packet[index])) }
-        let processed = try profile.process(packet, generation: generation)
+        let processed = try profile.process(packet, generation: generation, presence: &presence)
         if processed.isEmpty {
             missingPackets += 1
             if missingPackets > 3 { throw StreamFailure.processing }

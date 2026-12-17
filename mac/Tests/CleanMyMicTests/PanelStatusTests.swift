@@ -6,6 +6,20 @@ import Testing
     private let chinese = PanelText(language: "zh-Hans-CN")
     private let english = PanelText(language: "en-CN")
 
+    @Test func aShortSessionWithRealLossLeavesAWarningUntilTheNextStream() {
+        for stats in [TransportStats(inputDrops: 1), TransportStats(outputDrops: 1)] {
+            var warning = DeliveryWarning()
+            warning.observe(TransportStats(startupPadding: 6144, padding: 77))
+            #expect(warning.message(running: true, text: chinese) == nil)
+            warning.observe(stats)
+            #expect(warning.message(running: true, text: chinese)?.contains("漏字") == true)
+            warning.observe(TransportStats())
+            #expect(warning.message(running: false, text: english)?.contains("last session") == true)
+            warning = DeliveryWarning()
+            #expect(warning.message(running: false, text: chinese) == nil)
+        }
+    }
+
     @Test func staleSamplesCannotOutrankAnErrorRestartOrStandby() {
         for signal in [SignalState.idle, .waiting, .silent, .flowing] {
             for testing in [true, false] {

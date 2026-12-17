@@ -1,5 +1,22 @@
 import SwiftUI
 
+/// A short dictation can finish before the first health poll. Retain a loss
+/// warning until another stream starts, without retaining the audio.
+struct DeliveryWarning {
+    private(set) var dropped = false
+
+    mutating func observe(_ stats: TransportStats) {
+        if stats.inputDrops > 0 || stats.outputDrops > 0 { dropped = true }
+    }
+
+    func message(running: Bool, text: PanelText) -> String? {
+        guard dropped else { return nil }
+        return running
+            ? text("音频有丢失，可能漏字，请核对这次听写", "Audio dropped. Check this dictation for missing words")
+            : text("上次收音有丢失，请核对听写结果", "Audio dropped during the last session. Check your text")
+    }
+}
+
 /// Audio delivery and the system default are independent. An app can select the virtual mic directly.
 enum PanelActivity: Equatable {
     case disconnected, attention, starting, standby

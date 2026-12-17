@@ -83,6 +83,29 @@ struct EnhancerModelTests {
         }
     }
 
+    @Test func overflowDropsPreGapSpeechInDryWetAndBlendedModes() throws {
+        let marker = (0..<hop).map { 0.12 * sin(0.04 * Float($0)) }
+        let silence = [Float](repeating: 0, count: hop)
+        for strength: Float in [0, 0.5, 1] {
+            let engine = try makeEngine()
+            let control = try makeEngine()
+            for instance in [engine, control] {
+                instance.mix = strength
+                instance.preamp.enabled = true
+                instance.polish = StudioPolish(enabled: true, limitPeaks: true)
+            }
+            for _ in 0..<(engine.look + 10) { _ = try engine.process(marker) }
+            engine.setRecovery(nil, discontinuity: true)
+            for index in 0..<(engine.look + 12) {
+                let input = index <= engine.look + 2 ? silence : marker
+                let actual = try engine.process(input)
+                let expected = try control.process(input)
+                let maximum = zip(actual, expected).map { abs($0 - $1) }.max() ?? 1
+                try #require(maximum < 1e-5, "mix=\(strength), frame=\(index), error=\(maximum)")
+            }
+        }
+    }
+
     @Test func bypassKeepsAlignmentAndRestartsFromZeroOnEveryCycle() throws {
         let engine = try makeEngine()
         engine.preamp.enabled = true

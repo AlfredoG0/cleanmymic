@@ -209,6 +209,8 @@ nonisolated final class Pipeline: @unchecked Sendable {
                     outputConverter?.reset()
                     drift.reset()
                     echoCanceler?.reset()
+                    lock.withLock { systemTap }?.clear()
+                    recorder?.resetAlignment()
                     try speakerStream?.reset()
                     reset = true
                 }
